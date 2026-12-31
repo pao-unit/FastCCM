@@ -10,13 +10,15 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
-- CUDA kernels for float32 simplex correlation scores, with PyTorch as the fallback.
+- Compiled CPU and CUDA kernels for float32 simplex correlation scores, with PyTorch as the fallback.
 
 ## Performance
 
 Average runtime over three runs. All inputs use `float32`.
 
 ### Apple M4 Pro 64GB CPU
+
+Timed before the CPU kernel was added, so "Simplex" is the PyTorch path here.
 
 #### CCM matrices
 
@@ -57,10 +59,45 @@ Simplex and S-Map self-prediction timings with `E=20`,
 | T=32000 | 0.194169 | 1.255505 |
 | T=128000 | 2.788039 | 20.402604 |
 
+### AMD EPYC 9654 CPU, 10 threads
+
+The conditions are those of the tables above. "PyTorch" is the simplex path that
+`backend="torch"` selects, timed on the same machine.
+
+#### CCM matrices
+
+| Condition | Simplex (s) | Simplex, PyTorch (s) |
+|---|---:|---:|
+| 100x100, T=1000 | 0.035403 | 0.082379 |
+| 200x200, T=1000 | 0.076188 | 0.219948 |
+| 800x800, T=500 | 0.141101 | 0.910452 |
+| 100x100, T=8000 | 0.612447 | 3.314841 |
+
+#### Flat arrays
+
+| Sources | Targets | T | Simplex (s) | Simplex, PyTorch (s) |
+|---:|---:|---:|---:|---:|
+| 1000 | 1 | 1000 | 0.292871 | 0.612493 |
+| 5000 | 1 | 1000 | 1.390277 | 3.222724 |
+| 20000 | 1 | 1000 | 4.758894 | 17.131593 |
+| 20000 | 1 | 2000 | 12.626128 | 36.065544 |
+| 1 | 1000 | 1000 | 0.008826 | 0.018358 |
+| 1 | 5000 | 1000 | 0.049637 | 0.088136 |
+| 1 | 20000 | 1000 | 0.204226 | 0.346422 |
+| 1 | 20000 | 2000 | 0.443903 | 0.492463 |
+
+#### Single time series
+
+| Condition | Simplex (s) | Simplex, PyTorch (s) |
+|---|---:|---:|
+| T=2000 | 0.005730 | 0.005347 |
+| T=8000 | 0.035974 | 0.033382 |
+| T=32000 | 0.315290 | 0.486361 |
+| T=128000 | 2.256595 | 9.029148 |
+
 ### NVIDIA H100 PCIe GPU
 
-The conditions are those of the CPU tables. "PyTorch" is the simplex path that
-`backend="torch"` selects, timed on the same machine.
+The conditions and columns are those of the tables above.
 
 #### CCM matrices
 
@@ -132,16 +169,19 @@ pip install torch==2.10.0
 pip install fastccm
 ```
 
-### CUDA kernels
+### Compiled kernels
 
-On a CUDA device, `score_matrix` computes float32 simplex correlations in kernels
-that are compiled on first use. This typically takes under two seconds and needs
-no CUDA toolkit. The result is stored in `~/.cache/fastccm` (or
-`FASTCCM_CACHE_DIR`) for later runs. The kernels split the work to fit
-`memory_budget_gb` and the free GPU memory.
+`score_matrix` computes float32 simplex correlations in a compiled kernel on the
+CPU and on CUDA devices. All other calls use PyTorch, as does every call when
+the kernel is not available. Pass `backend="torch"` or `backend="fused"` to
+choose explicitly.
 
-All other calls use PyTorch, as does every call when the kernels cannot be
-compiled. Pass `backend="torch"` or `backend="fused"` to choose explicitly.
+- **CPU:** installing from source compiles the kernel when a C compiler is
+  available. Without one, the install still succeeds.
+- **CUDA:** the kernels are compiled on first use, which typically takes under
+  two seconds and needs no CUDA toolkit. The result is stored in
+  `~/.cache/fastccm` (or `FASTCCM_CACHE_DIR`) for later runs. The kernels split
+  the work to fit `memory_budget_gb` and the free GPU memory.
 
 ## Input format
 

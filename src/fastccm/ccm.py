@@ -29,8 +29,11 @@ from .utils.runtime import (
 )
 from .utils.logger import setup_logger
 from .cuda import simplex as cuda_simplex
+from .utils import fused_simplex
 import math
 import logging
+import platform
+import sys
 #torch.set_num_threads(os.cpu_count())  
 #torch.set_num_interop_threads(1)
 def _resolve_dtype(x):
@@ -49,6 +52,8 @@ def _resolve_dtype(x):
         return dt
     raise ValueError(f"Unknown dtype: {x!r}")
 
+
+_MATRIX_UNIT = sys.platform == "darwin" and platform.machine() == "arm64"
 
 _NO_NEIGHBORS = (
     "No usable neighbors for some queries. Every candidate was "
@@ -282,11 +287,12 @@ class PairwiseCCM:
             chunking on CPU.
             When this argument is omitted, the auto policy is used by default.
         backend : {"auto", "torch", "fused"}, optional (simplex only)
-            "fused" scores float32 correlations on CUDA in kernels compiled on
-            first use. They split the work to fit `memory_budget_gb` and the free
-            GPU memory, so `batch_size` and `target_batch_size` do not affect
-            them. "auto" uses them where they apply and PyTorch otherwise;
-            "fused" raises if they cannot run.
+            "fused" scores float32 correlations in a compiled kernel: one written
+            in C on the CPU, and one compiled on first use on CUDA. Neither needs
+            `batch_size` or `target_batch_size`. The CUDA kernel splits its work
+            to fit `memory_budget_gb` and the free GPU memory. "auto" uses a
+            kernel where it applies and is faster, and PyTorch otherwise; "fused"
+            raises if it cannot run.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -347,7 +353,7 @@ class PairwiseCCM:
     def _score_library_sizes(self, X_emb, Y_emb, library_sizes, *, seed, **kwargs):
         """
         `score_matrix` for several library sizes in one library scan, stacked on
-        a leading size axis, or None when the fused kernels do not apply.
+        a leading size axis, or None when no fused kernel applies.
 
         With a fixed seed the libraries are `randperm(n)[:size]`: prefixes of one
         permutation, scored on the same queries. Each entry therefore equals the
@@ -362,14 +368,14 @@ class PairwiseCCM:
 
     def __score(self, X_emb, Y_emb, *, seed, **kwargs):
         """
-        `__ccm_core` in "score" mode. Where the fused kernels apply, inputs too
+        `__ccm_core` in "score" mode. Where the CUDA kernels apply, inputs too
         large to load at once are scored in groups of sources and of targets.
         """
         def core(seed):
             return self.__ccm_core(mode="score", X_lib_list=X_emb, Y_lib_list=Y_emb,
                                    X_sample_list=X_emb, seed=seed, **kwargs)
 
-        if not self.__fused_kernel_applies(
+        if not self.device.startswith("cuda") or not self.__fused_kernel_applies(
                 kwargs.get("backend", "auto"), kwargs.get("method", "simplex"), get_metric(kwargs.get("metric", "corr"))):
             return core(seed)
 
@@ -1138,11 +1144,13 @@ class PairwiseCCM:
             if mode == "score":
                 fused_sizes = [min(int(size), min_len - tp) for size in (library_sizes or [library_size_res])]
             use_fused = self.__use_fused_kernel(
-                kwargs.get("backend", "auto"), mode=mode, metric_fn=metric_fn, nbrs_num=nbrs_num,
+                kwargs.get("backend", "auto"), mode=mode, metric_fn=metric_fn, x_dims=x_dims, nbrs_num=nbrs_num,
                 library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else 0,
             )
         if library_sizes is not None and (subtract_global or not use_fused):
             return None
+        if use_fused and batch_size not in (None, "auto") and batch_size <= 0:
+            raise ValueError("batch_size must be positive, 'auto', or None.")
 
         # ---------- 4) indices ----------
         gen_lib = gen_smpl = None
@@ -1158,6 +1166,23 @@ class PairwiseCCM:
         else:
             lib_indices  = self.__get_random_indices(min_len_lib - tp, library_size_res, gen_lib)
             smpl_indices = torch.arange(min_len_pred, device=self.device)  # same as original
+
+        fused_out = None
+        if use_fused and self.device.startswith("cpu"):
+            # This kernel takes the rows as loaded and centres them itself: PyTorch
+            # operations in between would wake threads that then slow it down.
+            self.logger.info("Simplex backend=fused library_sizes=%s", str(fused_sizes))
+            fused_out = fused_simplex.corr_scores(
+                *self.__load_rows(X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X),
+                *self.__load_rows(Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y),
+                lib_indices, smpl_indices, x_dims, nbrs_num, fused_sizes, exclusion_window,
+            )
+            if fused_out is None:
+                raise RuntimeError(_NO_NEIGHBORS)
+            if library_sizes is not None:
+                return fused_out
+            if not subtract_global:
+                return fused_out[0]
 
         # ---------- 5) sampling ----------
         # A ridge penalty also shrinks the intercept, so it is the one setting
@@ -1211,16 +1236,15 @@ class PairwiseCCM:
                 )
             if batch_size is not None and batch_size <= 0:
                 raise ValueError("batch_size must be positive, 'auto', or None.")
-            out = None
-            if use_fused:
-                out = self.__fused_simplex_scores(
+            if fused_out is None and use_fused:
+                fused_out = self.__cuda_simplex_scores(
                     X_lib, X_sample, Y_lib_s, Y_smp_s, lib_indices, smpl_indices,
                     nbrs_num, fused_sizes, exclusion_window,
                     required=kwargs.get("backend", "auto") == "fused",
                 )
                 if library_sizes is not None:
-                    return out
-                out = None if out is None else out[0]
+                    return fused_out
+            out = None if fused_out is None else fused_out[0]
             if out is None:
                 selected_batch_size = total_samples if batch_size is None else int(batch_size)
                 selected_target_batch_size = int(batch_auto_meta["target_batch_size"])
@@ -1793,6 +1817,10 @@ class PairwiseCCM:
             else:
                 window = np.stack([np.asarray(Xi[-min_len:]) for Xi in X], axis=0)
             window = load(window)
+            if device.startswith("cpu"):
+                # Same rows without waking PyTorch's thread pool; see fused_simplex.
+                window = window.detach().numpy()
+                return [torch.from_numpy(window.take(p.numpy(), axis=1)) for p in parts]
             return [torch.index_select(window, 1, p) for p in parts]
 
         if dim > 0 and not any(isinstance(Xi, torch.Tensor) for Xi in X):
@@ -2023,33 +2051,41 @@ class PairwiseCCM:
         return int(nbrs_num_max) * int(y_width) > self._BMM_FAST_ELEMS
 
     def __fused_kernel_applies(self, backend, method, metric_fn):
-        """Whether the CUDA kernels cover this kind of call, whatever its sizes."""
+        """Whether a compiled kernel covers this kind of call, whatever its sizes."""
         return (
             backend != "torch" and method == "simplex"
-            and self.device.startswith("cuda")
+            and (self.device.startswith("cuda") or (self.device.startswith("cpu") and fused_simplex.available()))
             and self.dtype == torch.float32 and self.compute_dtype == torch.float32
             and get_streaming_metric_kind(metric_fn) == "corr"
         )
 
-    def __use_fused_kernel(self, backend, *, mode, metric_fn, nbrs_num, library_sizes, sample_size):
-        """Whether the CUDA kernels can score this call."""
+    def __use_fused_kernel(self, backend, *, mode, metric_fn, x_dims, nbrs_num, library_sizes, sample_size):
+        """Whether the kernel of this device can score this call and, for "auto", should."""
         if backend not in ("auto", "torch", "fused"):
             raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
+        cuda = self.device.startswith("cuda")
         applies = (
             mode == "score" and sample_size >= 1
             and self.__fused_kernel_applies(backend, "simplex", metric_fn)
             and int(nbrs_num.min()) >= 1
-            and int(nbrs_num.max()) <= min(cuda_simplex.MAX_NEIGHBORS, *library_sizes)
+            and int(nbrs_num.max()) <= min(library_sizes)
+            and (not cuda or int(nbrs_num.max()) <= cuda_simplex.MAX_NEIGHBORS)
         )
         if backend == "fused" and not applies:
             raise ValueError(
-                "backend='fused' needs score_matrix on a CUDA device, float32 dtypes, metric='corr', at most "
-                f"{cuda_simplex.MAX_NEIGHBORS} neighbors, and libraries of at least nbrs_num points."
+                "backend='fused' needs score_matrix, float32 dtypes, metric='corr', libraries of at least nbrs_num "
+                "points, and either device='cpu' with the compiled extension or a CUDA device with at most "
+                f"{cuda_simplex.MAX_NEIGHBORS} neighbors."
             )
+        if backend == "auto" and applies and not cuda and _MATRIX_UNIT and len(library_sizes) == 1:
+            # Distances dominate wide embeddings over long libraries, and there
+            # Apple's matrix unit runs torch's matmul 10-20% faster.
+            wide = sum(x_dims) / len(x_dims) > 14
+            return not (wide and library_sizes[0] >= 2000)
         return applies
 
-    def __fused_simplex_scores(self, X_lib, X_sample, Y_lib, Y_sample, lib_indices, smpl_indices,
-                               nbrs_num, library_sizes, exclusion_window, required):
+    def __cuda_simplex_scores(self, X_lib, X_sample, Y_lib, Y_sample, lib_indices, smpl_indices,
+                              nbrs_num, library_sizes, exclusion_window, required):
         """Scores as (n_sizes, E_y, n_Y, n_X), or None when the kernels cannot be compiled here."""
         self._release_nbr_workspace()  # only the PyTorch path uses it
         try:

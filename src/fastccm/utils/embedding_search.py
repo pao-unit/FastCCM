@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from .centre import column_shift
 from .metrics import (
     stream_metric_state_init,
     stream_metric_state_update,
@@ -147,12 +148,7 @@ def paired_embedding_scores(
         block = np.ascontiguousarray(block.T)
         if not np.issubdtype(block.dtype, np.floating):
             block = block.astype(np.float64)
-        finite = np.isfinite(block)
-        total = np.where(finite, block, 0).sum(axis=1, keepdims=True, dtype=np.float64)
-        mean = total / np.maximum(finite.sum(axis=1, keepdims=True), 1)
-        constant = finite[:, :1] & (block == block[:, :1]).all(axis=1, keepdims=True)
-        shift = np.where(constant, block[:, :1], mean).astype(block.dtype)
-        return torch.as_tensor(block - shift, device=device, dtype=ccm.dtype)
+        return torch.as_tensor(block - column_shift(block, axis=1), device=device, dtype=ccm.dtype)
 
     output = np.empty((n_series, horizons_count, g), dtype=np.float32)
     for start in range(0, n_series, series_chunk):

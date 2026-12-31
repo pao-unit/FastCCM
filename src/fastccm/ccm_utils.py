@@ -380,7 +380,7 @@ class Functions:
         res_X_to_Y = []
         res_Y_to_X = []
 
-        # One scan per trial covers every size when the fused kernels apply.
+        # One scan per trial covers every size when a fused kernel applies.
         swept = None
         if seed is not None and method == "simplex":
             swept = self._swept_convergence(

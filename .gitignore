@@ -37,3 +37,5 @@ Thumbs.db
 *.log
 tests/
 results/
+*.so
+*.pyd
