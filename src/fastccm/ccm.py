@@ -57,13 +57,17 @@ class _NeighborLibrary:
     That mode evaluates ||q-p|| as a single matmul of augmented operands,
     [-2q, ||q||^2, 1] . [p, 1, ||p||^2]. The right-hand operand depends only on
     the library, so it is built once per call instead of once per batch.
+
+    `one_column` lists the sources that vary in their first column only (E = 1,
+    the rest being padding), or is None when there are none.
     """
 
-    __slots__ = ("augmented", "num_points")
+    __slots__ = ("augmented", "num_points", "one_column")
 
-    def __init__(self, augmented, num_points):
+    def __init__(self, augmented, num_points, one_column=None):
         self.augmented = augmented
         self.num_points = int(num_points)
+        self.one_column = one_column
 
 class PairwiseCCM:
     """
@@ -1939,7 +1943,64 @@ class PairwiseCCM:
         lib_c = self.__to_tensor(lib, dtype=self._promoted_compute_dtype())
         sq = lib_c.pow(2).sum(-1, True)
         pad = torch.ones_like(sq)
-        return _NeighborLibrary(torch.cat([lib_c, pad, sq], -1), lib_c.shape[1])
+        one_column = (lib_c[..., 1:] == 0).all(-1).all(-1).nonzero().flatten()
+        return _NeighborLibrary(torch.cat([lib_c, pad, sq], -1), lib_c.shape[1],
+                                one_column if one_column.numel() else None)
+
+    # Candidates selected beyond the k nearest, so that exact distances can
+    # settle an order that the matmul form gets wrong.
+    _SPARE_NEIGHBORS = 4
+    # Coordinates handled at once when queries are searched again.
+    _REDO_ELEMS = 1 << 24
+
+    def __exact_nearest(self, lib, sample, dist, near_sq, indices, k, one_column=None):
+        """
+        Distances and indices of the k nearest, from coordinate differences.
+
+        ||q||^2 + ||p||^2 - 2q.p cancels when q and p are close, and simplex
+        weights depend on ratios of exactly those distances. So `near_sq` and
+        `indices` only propose candidates. The k nearest are among them unless
+        a point left out could be nearer than the k-th within rounding; the few
+        queries where that is possible (smooth, noise-free series) search the
+        whole library exactly.
+
+        `dist` is the block the candidates came from. Its excluded and missing
+        entries are non-finite and stay so.
+        """
+        comp = near_sq.dtype
+        lib, sample = self.__to_tensor(lib, dtype=comp), self.__to_tensor(sample, dtype=comp)
+        n_x, n_q, n_sel = indices.shape
+        num_lib, width = lib.shape[1], lib.shape[2]
+        first_row = torch.arange(n_x, device=indices.device)[:, None, None] * num_lib
+        points = lib.reshape(-1, width).index_select(0, (indices + first_row).view(-1))
+        exact = points.view(n_x, n_q, n_sel, width).sub_(sample.unsqueeze(2)).square_().sum(-1)
+        exact = torch.where(torch.isfinite(near_sq), exact, near_sq)
+        if n_sel == k:
+            return exact.sqrt_(), indices
+
+        near, pick = exact.topk(k, dim=2, largest=False, sorted=False)
+        indices = indices.gather(2, pick)
+        if n_sel < num_lib:
+            # A product of width + 2 terms is off by at most (width + 2) * eps *
+            # (|q|^2 + |p|^2), and |p|^2 <= 2|q|^2 + 2|q - p|^2.
+            eps = torch.finfo(comp).eps
+            kth = near.amax(2)
+            scale = sample.square().sum(-1)
+            unsure = near_sq.amax(2) - 3 * (width + 2) * eps * (scale + kth) < kth
+            # Rounded data has many points at the same distance. When the spare
+            # candidates all tie with the k-th, up to the rounding of the
+            # coordinates, any choice is as good and another search is wasted.
+            unsure &= exact.amax(2) - kth > 8 * eps * (kth + (kth * scale).sqrt())
+            if one_column is not None:
+                unsure[one_column] = False  # ranked by differences already
+            if unsure.any():
+                src, query = unsure.nonzero(as_tuple=True)
+                step = max(1, self._REDO_ELEMS // (num_lib * width))
+                for x, q in zip(src.split(step), query.split(step)):
+                    row = (lib[x] - sample[x, q].unsqueeze(1)).square_().sum(-1)
+                    row.masked_fill_(~torch.isfinite(dist[x, q]), float("inf"))
+                    near[x, q], indices[x, q] = row.topk(k, dim=1, largest=False, sorted=False)
+        return near.sqrt_(), indices
 
     def __get_nbrs_indices_with_weights(
         self, lib, sample, n_nbrs, n_nbrs_max, lib_idx, sample_idx, exclusion_rad,
@@ -1975,18 +2036,22 @@ class PairwiseCCM:
                     (lib_idx[None, :] < (sample_idx[:, None] - exclusion_rad))
                 )
                 dist.masked_fill_(~allowed.unsqueeze(0), float("inf"))
+            n_sel = max(n_nbrs_max, min(n_nbrs_max + self._SPARE_NEIGHBORS, dist.shape[2]))
             if lib_index is None:
-                near_dist, indices = torch.topk(dist, n_nbrs_max, largest=False, sorted=False)
+                near_dist, indices = torch.topk(dist, n_sel, largest=False, sorted=False)
+                near_dist = near_dist.square()
             else:
-                chunk = self._prefilter_chunk(n_nbrs_max, dist.shape[2])
+                chunk = self._prefilter_chunk(n_sel, dist.shape[2])
                 if chunk:
-                    near_dist, indices = self.__prefilter_topk(dist, n_nbrs_max, chunk)
+                    near_dist, indices = self.__prefilter_topk(dist, n_sel, chunk)
                 else:
-                    sel = (dist.shape[0], dist.shape[1], n_nbrs_max)
+                    sel = (dist.shape[0], dist.shape[1], n_sel)
                     near_dist = self.__workspace("near_dist", sel, dist.dtype)
                     indices = self.__workspace("indices", sel, torch.long)
-                    self.__select_smallest(dist, n_nbrs_max, near_dist, indices)
-                near_dist.clamp_min_(0).sqrt_()
+                    self.__select_smallest(dist, n_sel, near_dist, indices)
+            near_dist, indices = self.__exact_nearest(
+                lib, sample, dist, near_dist, indices, n_nbrs_max,
+                one_column=None if lib_index is None else lib_index.one_column)
 
         with time_block(self.logger, self.device, timings, "weights"):
             weights, indices = self.__weights_from_dists(near_dist, indices, n_nbrs, n_nbrs_max)
@@ -2113,11 +2178,10 @@ class PairwiseCCM:
         """
         Squared `cdist(..., "use_mm_for_euclid_dist")` in a reusable buffer.
 
-        Rank raw squared distances and apply clamp and square root only to the
-        selected neighbors. Float32 cancellation can make near-zero squared
-        distances slightly negative, so this may choose a different member of a
-        zero-distance tie than the native path. Square-root rounding can likewise
-        create ties after selection.
+        These only rank the library: rounding can reorder close points and make
+        near-zero values slightly negative, so `__exact_nearest` recomputes the
+        distances of the selected ones. One-column sources take the difference
+        directly, because along a line many more points are that close.
 
         The result is a view into rows `knn_dist_row_width` may make longer
         than the library.
@@ -2131,7 +2195,13 @@ class PairwiseCCM:
         width = knn_dist_row_width(num_lib, self.device)
         rows = self.__workspace("dist", (q.shape[0], q.shape[1], width), comp)
         dist = rows[..., :num_lib]
+        one = lib_index.one_column
+        if one is not None and len(one) == len(q):
+            return torch.sub(q[..., :1], lib_index.augmented[..., :1].mT, out=dist).square_()
         torch.matmul(augmented, lib_index.augmented.mT, out=dist)
+        if one is not None:
+            p = lib_index.augmented[one, :, :1]
+            dist.index_copy_(0, one, (q[one, :, :1] - p.mT).square_())
         return dist
 
     _INTEGER_KEY_DTYPES = {torch.float32: torch.int32, torch.float64: torch.int64}
@@ -2187,7 +2257,9 @@ class PairwiseCCM:
                 indices = indices.gather(2, order)
 
         with time_block(self.logger, self.device, timings, "exp"):
-            d0 = near_dist.amin(dim=2, keepdim=True).clamp_min(eps)
+            # The floor only keeps a zero distance from dividing by zero. `eps`
+            # would flatten the weights of points that are closer than that.
+            d0 = near_dist.amin(dim=2, keepdim=True).clamp_min(torch.finfo(near_dist.dtype).tiny)
             w = near_dist.div(d0).neg_().exp_()
             w.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
 
