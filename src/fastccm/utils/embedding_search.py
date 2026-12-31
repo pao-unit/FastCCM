@@ -58,8 +58,6 @@ def paired_embedding_scores(
     original grid-wide padding and neighbor count to preserve tie behavior.
     Sampling uses the same common suffix and device RNG as score_matrix.
     """
-    from ..ccm import _finite_column_mean
-
     device = ccm.device
     n_time, n_series = x.shape
     grid = np.array([(e, tau) for tau in tau_range for e in E_range])
@@ -141,16 +139,26 @@ def paired_embedding_scores(
         lib = torch.randperm(common_len, device=device, generator=lib_gen)[:L].clone()
         sample = torch.randperm(common_len, device=device, generator=sample_gen)[:S].clone()
         trial_indices.append((lib, sample))
+
+    def centred(block):
+        # Remove each series' mean before the cast: float32 distances and
+        # correlation sums cancel when it is large against the spread, and
+        # scores do not depend on it.
+        block = np.ascontiguousarray(block.T)
+        if not np.issubdtype(block.dtype, np.floating):
+            block = block.astype(np.float64)
+        finite = np.isfinite(block)
+        total = np.where(finite, block, 0).sum(axis=1, keepdims=True, dtype=np.float64)
+        mean = total / np.maximum(finite.sum(axis=1, keepdims=True), 1)
+        constant = finite[:, :1] & (block == block[:, :1]).all(axis=1, keepdims=True)
+        shift = np.where(constant, block[:, :1], mean).astype(block.dtype)
+        return torch.as_tensor(block - shift, device=device, dtype=ccm.dtype)
+
     output = np.empty((n_series, horizons_count, g), dtype=np.float32)
     for start in range(0, n_series, series_chunk):
         stop = min(start + series_chunk, n_series)
-        # Remove each series' mean before the cast: float32 distances cancel
-        # when it is large against the spread. Correlations do not depend on it.
-        block = np.ascontiguousarray(x[:, start:stop].T)
-        block = block - _finite_column_mean(block[..., None])[..., 0]
-        raw_x = torch.as_tensor(block, device=device, dtype=ccm.dtype)
-        raw_y = raw_x if y is x else torch.as_tensor(
-            np.ascontiguousarray(y[:, start:stop].T), device=device, dtype=ccm.dtype)
+        raw_x = centred(x[:, start:stop])
+        raw_y = raw_x if y is x else centred(y[:, start:stop])
         n = stop - start
         k = neighbors_per_candidate.repeat(n)
         series_offsets = torch.arange(n, device=device)[:, None, None, None] * L

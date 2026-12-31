@@ -49,31 +49,6 @@ def _resolve_dtype(x):
     raise ValueError(f"Unknown dtype: {x!r}")
 
 
-def _finite_column_mean(window, keep_constant=False):
-    """
-    Per-column mean of a (..., T, E) window over its finite entries, as float64
-    NumPy with the time axis kept. Columns with no finite entry get 0, and so do
-    constant ones when `keep_constant` is set.
-    """
-    if isinstance(window, torch.Tensor):
-        acc = torch.float32 if window.device.type == "mps" else torch.float64
-        mean = window.mean(dim=-2, keepdim=True, dtype=acc).cpu().numpy().astype(np.float64)
-    else:
-        mean = window.mean(axis=-2, keepdims=True, dtype=np.float64)
-    if not np.isfinite(mean).all():
-        values = window.cpu().numpy() if isinstance(window, torch.Tensor) else window
-        finite = np.isfinite(values)
-        total = np.where(finite, values, 0).sum(axis=-2, keepdims=True, dtype=np.float64)
-        mean = total / np.maximum(finite.sum(axis=-2, keepdims=True), 1)
-    if keep_constant:
-        if isinstance(window, torch.Tensor):
-            constant = (window == window[..., :1, :]).all(dim=-2, keepdim=True).cpu().numpy()
-        else:
-            constant = (window == window[..., :1, :]).all(axis=-2, keepdims=True)
-        mean = np.where(constant, 0.0, mean)
-    return mean
-
-
 class _NeighborLibrary:
     """
     The library side of `torch.cdist(..., "use_mm_for_euclid_dist")`, hoisted out
@@ -697,11 +672,8 @@ class PairwiseCCM:
             )
 
         # ---------- 4) sampling ----------
-        X_nodes = self.__get_random_sample(
-            X_emb, min_len, x_indices, num_ts_X, max_E_X,
-            shift=self.__source_shift(X_emb, min_len, max_E_X),
-        )
-        Y_nodes = self.__get_random_sample(Y_emb, min_len, y_indices, num_ts_Y, max_E_Y)
+        X_nodes, = self.__centred(self.__load_rows(X_emb, min_len, [x_indices], num_ts_X, max_E_X))
+        Y_nodes, = self.__uncentred(self.__load_rows(Y_emb, min_len, [y_indices], num_ts_Y, max_E_Y))
 
         sample_batch_size = self.__resolve_moran_batch_size(
             X_nodes,
@@ -1089,22 +1061,23 @@ class PairwiseCCM:
 
         # ---------- 5) sampling ----------
         # A ridge penalty also shrinks the intercept, so it is the one setting
-        # whose result depends on where the source is centred.
-        x_shift = None
-        if not (method == "smap" and global_ridge > 0.0):
-            x_shift = self.__source_shift(
-                X_lib_list, min_len if mode == "score" else min_len_lib, max_E_X,
-                keep_constant=(method == "smap"),
-            )
+        # whose result depends on where the series are centred.
+        centre = not (method == "smap" and global_ridge > 0.0)
+        prepare = self.__centred if centre else self.__uncentred
+        keep = {"keep_constant": True} if centre and method == "smap" else {}
         if mode == "score":
-            X_lib    = self.__get_random_sample(X_lib_list, min_len, lib_indices,  num_ts_X, max_E_X, shift=x_shift)
-            X_sample = self.__get_random_sample(X_lib_list, min_len, smpl_indices, num_ts_X, max_E_X, shift=x_shift)
-            Y_lib_s  = self.__get_random_sample(Y_lib_list, min_len, lib_indices + tp,  num_ts_Y, max_E_Y)
-            Y_smp_s  = self.__get_random_sample(Y_lib_list, min_len, smpl_indices + tp, num_ts_Y, max_E_Y)
+            X_lib, X_sample = prepare(self.__load_rows(
+                X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X), **keep)
+            # Every metric compares predictions with targets, so moving both by
+            # the same amount leaves the score alone.
+            Y_lib_s, Y_smp_s = prepare(self.__load_rows(
+                Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y))
         else:
-            X_lib    = self.__get_random_sample(X_lib_list,   min_len_lib,  lib_indices,      num_ts_X, max_E_X, shift=x_shift)
-            X_sample = self.__get_random_sample(X_sample_list,min_len_pred, smpl_indices,     num_ts_X, max_E_X, shift=x_shift)
-            Y_lib_s  = self.__get_random_sample(Y_lib_list,   min_len_lib,  lib_indices + tp, num_ts_Y, max_E_Y)
+            X_lib, X_sample = prepare(
+                self.__load_rows(X_lib_list, min_len_lib, [lib_indices], num_ts_X, max_E_X)
+                + self.__load_rows(X_sample_list, min_len_pred, [smpl_indices], num_ts_X, max_E_X), **keep)
+            Y_lib_s, = self.__uncentred(self.__load_rows(
+                Y_lib_list, min_len_lib, [lib_indices + tp], num_ts_Y, max_E_Y))
             Y_smp_s  = None
 
         # ---------- 6) method call ----------
@@ -1680,69 +1653,86 @@ class PairwiseCCM:
         return torch.randperm(num_points, device=self.device, generator=generator)[:sample_len]
 
 
-    def __source_shift(self, X, min_len, max_E, keep_constant=False):
+    def __load_rows(self, X, min_len, parts, dim, max_E):
         """
-        Mean of every source column, as a (num_series, 1, max_E) float64 array.
+        For each index tensor in `parts`, those rows of every series' last
+        `min_len` steps as a (dim, rows, max_E) block, zero-padded on the right.
 
-        Squared distances are evaluated as ||q||^2 + ||p||^2 - 2 q.p, which
-        cancels catastrophically in float32 once a series' mean is large against
-        its spread. Distances and intercept models do not depend on the shift,
-        so it is removed while the data still has its input precision.
-
-        S-Map passes `keep_constant`: a constant column moved to zero would turn
-        its nearly singular normal matrix into an exactly singular one, and the
-        solve would then raise for the whole batch.
+        Blocks keep the input's precision (float64 for integers), so that
+        `__centred` can remove the means before the working dtype rounds them.
+        They sit on the device, except on MPS, which has no float64.
         """
-        if isinstance(X, (torch.Tensor, np.ndarray)) and X.ndim == 3:
-            return _finite_column_mean(X[:, -min_len:, :], keep_constant)
-        shift = np.zeros((len(X), 1, int(max_E)), dtype=np.float64)
-        for i, Xi in enumerate(X):
-            window = Xi[-min_len:]
+        device = "cpu" if self.device.startswith("mps") else self.device
+        parts = [p.to(device) for p in parts]
+
+        def load(window):
             if not isinstance(window, torch.Tensor):
-                window = np.asarray(window)
-            shift[i, :, :window.shape[-1]] = _finite_column_mean(window, keep_constant)
-        return shift
+                window = torch.as_tensor(np.asarray(window))
+            if not window.is_floating_point():
+                window = window.to(torch.float64)
+            elif window.dtype in (torch.float16, torch.bfloat16):
+                window = window.to(torch.float32)
+            return window.to(device)
 
-    @staticmethod
-    def __subtract_shift(block, shift):
-        """`block - shift` in the block's own precision (float64 for integers)."""
-        if isinstance(block, torch.Tensor):
-            if not block.is_floating_point():
-                block = block.to(torch.float32 if block.device.type == "mps" else torch.float64)
-            return block - torch.as_tensor(shift, dtype=block.dtype, device=block.device)
-        if not np.issubdtype(block.dtype, np.floating):
-            block = block.astype(np.float64)
-        return block - shift.astype(block.dtype, copy=False)
-
-    def __get_random_sample(self, X, min_len, indices, dim, max_E, shift=None):
-        """
-        Rows `indices` of every series' last `min_len` steps, zero-padded to
-        `max_E`, with `shift` (see `__source_shift`) removed before the cast to
-        the working dtype.
-        """
         if dim > 0 and self.__can_stack_sample_block(X, min_len, max_E):
             if isinstance(X, (torch.Tensor, np.ndarray)):
-                stacked = X[:, -min_len:, :]
+                window = X[:, -min_len:, :]
             elif isinstance(X[0], torch.Tensor):
-                stacked = torch.stack([Xi[-min_len:] for Xi in X], dim=0)
+                window = torch.stack([Xi[-min_len:] for Xi in X], dim=0)
             else:
-                stacked = np.stack([np.asarray(Xi[-min_len:]) for Xi in X], axis=0)
-            if shift is not None:
-                stacked = self.__subtract_shift(stacked, shift)
-            return torch.index_select(self.__to_tensor(stacked), 1, indices)
+                window = np.stack([np.asarray(Xi[-min_len:]) for Xi in X], axis=0)
+            window = load(window)
+            return [torch.index_select(window, 1, p) for p in parts]
 
-        X_buf = torch.zeros((dim, indices.shape[0], max_E),device=self.device, dtype=self.dtype)
+        if dim > 0 and not any(isinstance(Xi, torch.Tensor) for Xi in X):
+            # Pad on the host and move one block per part, not one per series.
+            rows = [p.cpu().numpy() for p in parts]
+            windows = [np.asarray(Xi)[-min_len:] for Xi in X]
+            single = all(w.dtype in (np.float32, np.float16) for w in windows)
+            blocks = [np.zeros((dim, len(r), max_E), np.float32 if single else np.float64) for r in rows]
+            for i, window in enumerate(windows):
+                for r, block in zip(rows, blocks):
+                    block[i, :, :window.shape[-1]] = window[r]
+            return [load(block) for block in blocks]
 
-        for i in range(dim):
-            Xi = X[i][-min_len:]
-            if not isinstance(Xi, torch.Tensor):
-                Xi = np.asarray(Xi)
-            width = Xi.shape[-1]
-            if shift is not None:
-                Xi = self.__subtract_shift(Xi, shift[i, :, :width])
-            X_buf[i, :, :width] = self.__to_tensor(Xi)[indices]
+        windows = [load(Xi[-min_len:]) for Xi in X]
+        single = all(w.dtype == torch.float32 for w in windows)
+        blocks = [torch.zeros((dim, p.shape[0], max_E), device=device,
+                              dtype=torch.float32 if single else torch.float64) for p in parts]
+        for i, window in enumerate(windows):
+            for p, block in zip(parts, blocks):
+                block[i, :, :window.shape[-1]] = window[p]
+        return blocks
 
-        return X_buf
+    def __uncentred(self, blocks):
+        return [self.__to_tensor(block) for block in blocks]
+
+    def __centred(self, blocks, keep_constant=False):
+        """
+        The blocks in the working dtype, less every column's mean over the first.
+
+        Squared distances are evaluated as ||q||^2 + ||p||^2 - 2 q.p and
+        correlations from raw sums, and both cancel catastrophically in float32
+        once a series' mean is large against its spread. Distances, intercept
+        models and scores do not depend on the shift.
+
+        A constant column becomes exactly zero. S-Map passes `keep_constant`
+        because that would turn its nearly singular normal matrix into an
+        exactly singular one, and the solve would raise for the whole batch.
+        """
+        ref = blocks[0]
+        if ref.shape[1] == 0:
+            return self.__uncentred(blocks)
+        shift = ref.mean(dim=1, keepdim=True, dtype=torch.float64)
+        if not bool(torch.isfinite(shift).all()):
+            finite = torch.isfinite(ref)
+            total = ref.masked_fill(~finite, 0).sum(dim=1, keepdim=True, dtype=torch.float64)
+            shift = total / finite.sum(dim=1, keepdim=True).clamp_min(1)
+        shift = shift.to(ref.dtype)
+        first = ref[:, :1]
+        constant = (ref == first).all(dim=1, keepdim=True) & torch.isfinite(first)
+        shift = torch.where(constant, torch.zeros_like(first) if keep_constant else first, shift)
+        return [self.__to_tensor(block.sub_(shift.to(block.dtype))) for block in blocks]
 
     def __can_stack_sample_block(self, X, min_len, max_E):
         if len(X) == 0:
@@ -2219,7 +2209,7 @@ class PairwiseCCM:
 
 
     def __get_local_weights(self, lib, sublib, subset_idx, sample_idx, exclusion_rad, theta):
-        # Already centred unless a ridge penalty is in play; see __source_shift.
+        # Already centred unless a ridge penalty is in play; see __centred.
         centre = lib.nanmean(dim=1, keepdim=True).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
         dist = self._cdist(sublib - centre, lib - centre)
         if theta == None:
