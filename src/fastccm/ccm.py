@@ -28,8 +28,11 @@ from .utils.runtime import (
     resolve_simplex_target_batch_size,
 )
 from .utils.logger import setup_logger
+from .utils import fused_simplex
 import math
 import logging
+import platform
+import sys
 #torch.set_num_threads(os.cpu_count())  
 #torch.set_num_interop_threads(1)
 def _resolve_dtype(x):
@@ -47,6 +50,16 @@ def _resolve_dtype(x):
     if isinstance(dt, torch.dtype):
         return dt
     raise ValueError(f"Unknown dtype: {x!r}")
+
+
+_MATRIX_UNIT = sys.platform == "darwin" and platform.machine() == "arm64"
+
+_NO_NEIGHBORS = (
+    "No usable neighbors for some queries. Every candidate was "
+    "either excluded by `exclusion_window` or non-finite. Reduce "
+    "`exclusion_window`, increase `library_size`, or check the "
+    "embeddings for NaN/inf values."
+)
 
 
 class _NeighborLibrary:
@@ -267,6 +280,11 @@ class PairwiseCCM:
             `"auto"` applies a device-aware policy: unsplit on CUDA, calibrated
             chunking on CPU.
             When this argument is omitted, the auto policy is used by default.
+        backend : {"auto", "torch", "fused"}, optional (simplex only)
+            "fused" is a compiled CPU kernel for float32 correlation scores. It
+            needs no batching, so `batch_size`, `target_batch_size` and
+            `memory_budget_gb` do not affect it. "auto" uses it where it applies
+            and is faster, and PyTorch otherwise; "fused" raises if it cannot run.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -326,6 +344,25 @@ class PairwiseCCM:
             self._release_nbr_workspace()
             soft_clear(self.logger, self.device)
         return r_AB
+
+    def _score_library_sizes(self, X_emb, Y_emb, library_sizes, *, seed, **kwargs):
+        """
+        `score_matrix` for several library sizes in one library scan, stacked on
+        a leading size axis, or None when the fused kernel does not apply.
+
+        With a fixed seed the libraries are `randperm(n)[:size]`: prefixes of one
+        permutation, scored on the same queries. Each entry therefore equals the
+        separate call. Without a seed the calls would draw independent
+        libraries, so callers must not use this.
+        """
+        sizes = [int(size) for size in library_sizes]
+        if seed is None or not sizes or min(sizes) < 1:
+            return None
+        out = self.__ccm_core(
+            mode="score", X_lib_list=X_emb, Y_lib_list=Y_emb, X_sample_list=X_emb,
+            library_size=max(sizes), library_sizes=sizes, seed=seed, **kwargs
+        )
+        return None if out is None else out.numpy()
 
     def predict_matrix(
             self, 
@@ -910,6 +947,7 @@ class PairwiseCCM:
         metric="corr",
         subtract_global=False,
         batch_size=None,
+        library_sizes=None,        # several sizes in one fused scan; None if it does not apply
         **kwargs
     ):
         metric_fn = get_metric(metric)
@@ -1044,6 +1082,15 @@ class PairwiseCCM:
             predict_output_bytes = pred_bytes
             self._log_predict_output_allocation(pred_shape, pred_bytes)
 
+        fused_sizes = [min(int(size), min_len - tp) for size in (library_sizes or [library_size_res])] \
+            if mode == "score" else []
+        use_fused = method == "simplex" and self.__use_fused_kernel(
+            kwargs.get("backend", "auto"), mode=mode, metric_fn=metric_fn,
+            x_dims=x_dims, nbrs_num=nbrs_num, library_sizes=fused_sizes,
+        )
+        if library_sizes is not None and (subtract_global or not use_fused):
+            return None
+
         # ---------- 4) indices ----------
         gen_lib = gen_smpl = None
         if seed is not None:
@@ -1082,7 +1129,31 @@ class PairwiseCCM:
 
         # ---------- 6) method call ----------
         return_pred = (Y_smp_s is None)
-        if method == "simplex":
+        if use_fused:
+            if batch_size not in (None, "auto") and batch_size <= 0:
+                raise ValueError("batch_size must be positive, 'auto', or None.")
+            self.logger.info("Simplex backend=fused library_sizes=%s", str(fused_sizes))
+            out = fused_simplex.corr_scores(
+                X_lib, X_sample, Y_lib_s, Y_smp_s, lib_indices, smpl_indices,
+                x_dims, nbrs_num, fused_sizes, exclusion_window,
+            )
+            if out is None:
+                raise RuntimeError(_NO_NEIGHBORS)
+            if library_sizes is not None:
+                return out
+            out = out[0]
+            if subtract_global and batch_size == "auto":
+                # The global baseline below still runs in query batches.
+                batch_size, _ = auto_batch_size_simplex(
+                    X_lib, X_sample, Y_lib_s, int(nbrs_num.max()),
+                    dtype=self.dtype,
+                    compute_dtype=self.compute_dtype,
+                    budget_gb=self.memory_budget_gb,
+                    target_batch_size=target_batch_size,
+                    extra_base_bytes=int(Y_smp_s.numel() * Y_smp_s.element_size()),
+                )
+
+        elif method == "simplex":
             auto_batch = (batch_size == "auto")
             nbrs_num_max = nbrs_num.max().item()
             total_samples = int(X_sample.shape[1])
@@ -1911,6 +1982,32 @@ class PairwiseCCM:
             return False
         return int(nbrs_num_max) * int(y_width) > self._BMM_FAST_ELEMS
 
+    def __use_fused_kernel(self, backend, *, mode, metric_fn, x_dims, nbrs_num, library_sizes):
+        """Whether the compiled kernel can score this call and, for "auto", should."""
+        if backend not in ("auto", "torch", "fused"):
+            raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
+        if backend == "torch":
+            return False
+        applies = (
+            fused_simplex.available()
+            and mode == "score"
+            and self.device.startswith("cpu")
+            and self.dtype == torch.float32 and self.compute_dtype == torch.float32
+            and get_streaming_metric_kind(metric_fn) == "corr"
+            and 1 <= int(nbrs_num.min()) and int(nbrs_num.max()) <= min(library_sizes)
+        )
+        if backend == "fused" and not applies:
+            raise ValueError(
+                "backend='fused' needs the compiled extension, device='cpu', float32 "
+                "dtypes, metric='corr', and libraries of at least nbrs_num points."
+            )
+        if backend == "auto" and _MATRIX_UNIT and len(library_sizes) == 1:
+            # Distances dominate wide embeddings over long libraries, and there
+            # Apple's matrix unit runs torch's matmul 10-20% faster.
+            wide = sum(x_dims) / len(x_dims) > 14
+            return applies and not (wide and library_sizes[0] >= 2000)
+        return applies
+
     def _release_nbr_workspace(self):
         self._nbr_workspace = {}
 
@@ -2194,12 +2291,7 @@ class PairwiseCCM:
             sumw = w.sum(dim=2, keepdim=True)
             zero = sumw <= eps
             if zero.any():
-                raise RuntimeError(
-                    "No usable neighbors for some queries. Every candidate was "
-                    "either excluded by `exclusion_window` or non-finite. Reduce "
-                    "`exclusion_window`, increase `library_size`, or check the "
-                    "embeddings for NaN/inf values."
-                )
+                raise RuntimeError(_NO_NEIGHBORS)
             out = w.div_(sumw.clamp_min(eps)).to(self.dtype)
 
         if self._debug_enabled():

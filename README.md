@@ -10,6 +10,7 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
+- Compiled CPU kernel for float32 simplex correlation scores, with PyTorch as the fallback.
 
 ## Performance
 
@@ -82,6 +83,10 @@ pip install fastccm
 pip install torch==2.10.0
 pip install fastccm
 ```
+
+Installing from source compiles the CPU kernel when a C compiler is available.
+Without one, the install still succeeds and scoring runs on PyTorch. Pass
+`backend="torch"` or `backend="fused"` to `score_matrix` to choose explicitly.
 
 ## Input format
 
