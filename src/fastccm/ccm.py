@@ -1090,6 +1090,8 @@ class PairwiseCCM:
         )
         if library_sizes is not None and (subtract_global or not use_fused):
             return None
+        if use_fused and batch_size not in (None, "auto") and batch_size <= 0:
+            raise ValueError("batch_size must be positive, 'auto', or None.")
 
         # ---------- 4) indices ----------
         gen_lib = gen_smpl = None
@@ -1113,12 +1115,26 @@ class PairwiseCCM:
         prepare = self.__centred if centre else self.__uncentred
         keep = {"keep_constant": True} if centre and method == "smap" else {}
         if mode == "score":
-            X_lib, X_sample = prepare(self.__load_rows(
-                X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X), **keep)
+            X_rows = self.__load_rows(
+                X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X)
+            Y_rows = self.__load_rows(
+                Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y)
+            if use_fused:
+                self.logger.info("Simplex backend=fused library_sizes=%s", str(fused_sizes))
+                fused_out = fused_simplex.corr_scores(
+                    *X_rows, *Y_rows, lib_indices, smpl_indices,
+                    x_dims, nbrs_num, fused_sizes, exclusion_window,
+                )
+                if fused_out is None:
+                    raise RuntimeError(_NO_NEIGHBORS)
+                if library_sizes is not None:
+                    return fused_out
+                if not subtract_global:
+                    return fused_out[0]
+            X_lib, X_sample = prepare(X_rows, **keep)
             # Every metric compares predictions with targets, so moving both by
             # the same amount leaves the score alone.
-            Y_lib_s, Y_smp_s = prepare(self.__load_rows(
-                Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y))
+            Y_lib_s, Y_smp_s = prepare(Y_rows)
         else:
             X_lib, X_sample = prepare(
                 self.__load_rows(X_lib_list, min_len_lib, [lib_indices], num_ts_X, max_E_X)
@@ -1130,19 +1146,8 @@ class PairwiseCCM:
         # ---------- 6) method call ----------
         return_pred = (Y_smp_s is None)
         if use_fused:
-            if batch_size not in (None, "auto") and batch_size <= 0:
-                raise ValueError("batch_size must be positive, 'auto', or None.")
-            self.logger.info("Simplex backend=fused library_sizes=%s", str(fused_sizes))
-            out = fused_simplex.corr_scores(
-                X_lib, X_sample, Y_lib_s, Y_smp_s, lib_indices, smpl_indices,
-                x_dims, nbrs_num, fused_sizes, exclusion_window,
-            )
-            if out is None:
-                raise RuntimeError(_NO_NEIGHBORS)
-            if library_sizes is not None:
-                return out
-            out = out[0]
-            if subtract_global and batch_size == "auto":
+            out = fused_out[0]
+            if batch_size == "auto":
                 # The global baseline below still runs in query batches.
                 batch_size, _ = auto_batch_size_simplex(
                     X_lib, X_sample, Y_lib_s, int(nbrs_num.max()),
@@ -1753,6 +1758,10 @@ class PairwiseCCM:
             else:
                 window = np.stack([np.asarray(Xi[-min_len:]) for Xi in X], axis=0)
             window = load(window)
+            if device.startswith("cpu"):
+                # Same rows without waking PyTorch's thread pool; see fused_simplex.
+                window = window.detach().numpy()
+                return [torch.from_numpy(window.take(p.numpy(), axis=1)) for p in parts]
             return [torch.index_select(window, 1, p) for p in parts]
 
         if dim > 0 and not any(isinstance(Xi, torch.Tensor) for Xi in X):

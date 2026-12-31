@@ -95,15 +95,40 @@ def test_target_widths_and_input_types():
 
 
 def test_thread_count_does_not_matter():
-    before = torch.get_num_threads()
+    before, work = torch.get_num_threads(), fused_simplex._WORK_PER_THREAD
     try:
+        fused_simplex._WORK_PER_THREAD = 1  # these inputs are too small to be split otherwise
         for dims, targets in (([5], 1), ([5, 3], 700), (DIMS * 8, 3)):
             X, Y = make(T=700, dims=dims, targets=targets, width=1)
             torch.set_num_threads(1)
             one = score(X, Y)
-            torch.set_num_threads(4)
-            close(score(X, Y), one, 1e-6)
+            for threads in (2, 4, 9):
+                torch.set_num_threads(threads)
+                close(score(X, Y), one, 1e-6)
     finally:
+        fused_simplex._WORK_PER_THREAD = work
+        torch.set_num_threads(before)
+
+
+def test_small_calls_use_few_threads():
+    """Threads follow the work, however many PyTorch may use."""
+    before, pool, started = torch.get_num_threads(), fused_simplex.ThreadPoolExecutor, []
+
+    def counting(threads):
+        started.append(threads)
+        return pool(threads)
+
+    fused_simplex.ThreadPoolExecutor = counting
+    try:
+        torch.set_num_threads(64)
+        X, Y = make(dims=[3], targets=1, width=1)
+        score(X, Y)
+        assert not started, started
+        X, Y = make(T=1000, dims=[5] * 20, targets=20)
+        score(X, Y)
+        assert 2 <= started[0] <= 40, started
+    finally:
+        fused_simplex.ThreadPoolExecutor = pool
         torch.set_num_threads(before)
 
 
@@ -114,7 +139,8 @@ def test_sweep_equals_separate_calls():
     for kw in ({}, {"tp": 3}, {"sample_size": 77}, {"nbrs_num": 6}):
         kw = {"exclusion_window": 3, "seed": 5, **kw}
         swept = ccm._score_library_sizes(X, Y, sizes, **kw)
-        close(swept, np.stack([ccm.score_matrix(X, Y, library_size=s, backend="fused", **kw) for s in sizes]), 1e-6)
+        # Not to the last bit: each call centres on its own library.
+        close(swept, np.stack([ccm.score_matrix(X, Y, library_size=s, backend="fused", **kw) for s in sizes]), 5e-6)
     args = dict(library_sizes=[30, 100, 250], trials=3, exclusion_window=3, seed=1)
     f = Functions(device="cpu")
     reference = Functions(device="cpu", dtype="float64", compute_dtype="float64")
