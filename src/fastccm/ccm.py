@@ -28,6 +28,7 @@ from .utils.runtime import (
     resolve_simplex_target_batch_size,
 )
 from .utils.logger import setup_logger
+from .cuda import simplex as cuda_simplex
 import math
 import logging
 #torch.set_num_threads(os.cpu_count())  
@@ -47,6 +48,14 @@ def _resolve_dtype(x):
     if isinstance(dt, torch.dtype):
         return dt
     raise ValueError(f"Unknown dtype: {x!r}")
+
+
+_NO_NEIGHBORS = (
+    "No usable neighbors for some queries. Every candidate was "
+    "either excluded by `exclusion_window` or non-finite. Reduce "
+    "`exclusion_window`, increase `library_size`, or check the "
+    "embeddings for NaN/inf values."
+)
 
 
 class _NeighborLibrary:
@@ -109,7 +118,8 @@ class PairwiseCCM:
             Math-ops dtype used for heavy linear algebra (e.g., distances, solves).
             If None, uses the same value as `dtype`. 
         memory_budget_gb : float, default 1.0
-            Memory budget (GB) used by automatic batching (`batch_size="auto"`).
+            Memory budget (GB) used by automatic batching (`batch_size="auto"`)
+            and by the CUDA kernels.
             Larger values increase batch size and speed, but use more memory.
         """
         self.device = device
@@ -271,6 +281,12 @@ class PairwiseCCM:
             `"auto"` applies a device-aware policy: unsplit on CUDA, calibrated
             chunking on CPU.
             When this argument is omitted, the auto policy is used by default.
+        backend : {"auto", "torch", "fused"}, optional (simplex only)
+            "fused" scores float32 correlations on CUDA in kernels compiled on
+            first use. They split the work to fit `memory_budget_gb` and the free
+            GPU memory, so `batch_size` and `target_batch_size` do not affect
+            them. "auto" uses them where they apply and PyTorch otherwise;
+            "fused" raises if they cannot run.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -307,11 +323,8 @@ class PairwiseCCM:
             "score_matrix started (n_x=%d, n_y=%d, method=%s, tp=%d, metric=%s)",
             len(X_emb), len(Y_emb), method, tp, metric
         )
-        r_AB = self.__ccm_core(
-            mode="score",
-            X_lib_list=X_emb,
-            Y_lib_list=Y_emb,
-            X_sample_list=X_emb,
+        r_AB = self.__score(
+            X_emb, Y_emb,
             library_size=library_size,
             sample_size=sample_size,
             exclusion_window=exclusion_window,
@@ -330,6 +343,77 @@ class PairwiseCCM:
             self._release_nbr_workspace()
             soft_clear(self.logger, self.device)
         return r_AB
+
+    def _score_library_sizes(self, X_emb, Y_emb, library_sizes, *, seed, **kwargs):
+        """
+        `score_matrix` for several library sizes in one library scan, stacked on
+        a leading size axis, or None when the fused kernels do not apply.
+
+        With a fixed seed the libraries are `randperm(n)[:size]`: prefixes of one
+        permutation, scored on the same queries. Each entry therefore equals the
+        separate call. Without a seed the calls would draw independent
+        libraries, so callers must not use this.
+        """
+        sizes = [int(size) for size in library_sizes]
+        if seed is None or not sizes or min(sizes) < 1:
+            return None
+        out = self.__score(X_emb, Y_emb, library_size=max(sizes), library_sizes=sizes, seed=seed, **kwargs)
+        return None if out is None else out.to("cpu").numpy()
+
+    def __score(self, X_emb, Y_emb, *, seed, **kwargs):
+        """
+        `__ccm_core` in "score" mode. Where the fused kernels apply, inputs too
+        large to load at once are scored in groups of sources and of targets.
+        """
+        def core(seed):
+            return self.__ccm_core(mode="score", X_lib_list=X_emb, Y_lib_list=Y_emb,
+                                   X_sample_list=X_emb, seed=seed, **kwargs)
+
+        if not self.__fused_kernel_applies(
+                kwargs.get("backend", "auto"), kwargs.get("method", "simplex"), get_metric(kwargs.get("metric", "corr"))):
+            return core(seed)
+
+        length = min(series.shape[0] for group in (X_emb, Y_emb) for series in group)
+
+        def load_bytes(group):  # the series, a library and the queries drawn from them
+            single = all(str(dtype).endswith(("float32", "float16")) for dtype in {series.dtype for series in group})
+            return 3 * len(group) * length * max(series.shape[-1] for series in group) * (4 if single else 8)
+
+        loads = [load_bytes(group) for group in (X_emb, Y_emb)]
+        limit = max(1, cuda_simplex.free_bytes(self.device, 4 * max(loads)) // 4)
+        steps = [max(1, len(group) // -(-load // limit)) for group, load in zip((X_emb, Y_emb), loads)]
+        if steps == [len(X_emb), len(Y_emb)]:
+            try:
+                return core(seed)
+            except RuntimeError as error:
+                if not is_oom_error(error) or len(X_emb) + len(Y_emb) == 2:
+                    raise
+            # Out of the handler, where the tensors of the failed call are gone.
+            soft_clear(self.logger, self.device)
+            steps = [-(-len(group) // 2) for group in (X_emb, Y_emb)]
+
+        self.logger.info("Inputs do not fit on the GPU at once: scoring groups of %d sources and %d targets", *steps)
+        if seed is None:  # every group must draw the same library and queries
+            seed = int(torch.randint(2**31, ()))
+        nbrs_num = kwargs.pop("nbrs_num", None)
+        width = max(series.shape[-1] for series in Y_emb)
+        Y_cut = [series[-length:] for series in Y_emb]
+        out = None
+        for x0 in range(0, len(X_emb), steps[0]):
+            x1 = min(len(X_emb), x0 + steps[0])
+            X_cut = [series[-length:] for series in X_emb[x0:x1]]
+            if nbrs_num is not None:
+                kwargs["nbrs_num"] = nbrs_num if isinstance(nbrs_num, int) else nbrs_num[x0:x1]
+            for y0 in range(0, len(Y_emb), steps[1]):
+                y1 = min(len(Y_emb), y0 + steps[1])
+                part = self.__score(X_cut, Y_cut[y0:y1], seed=seed, **kwargs)
+                if part is None:
+                    return None
+                if out is None:
+                    # Targets narrower than the widest one score NaN in the rest.
+                    out = torch.full((*part.shape[:-3], width, len(Y_emb), len(X_emb)), float("nan"), dtype=part.dtype)
+                out[..., :part.shape[-3], y0:y1, x0:x1] = part
+        return out
 
     def predict_matrix(
             self, 
@@ -914,6 +998,7 @@ class PairwiseCCM:
         metric="corr",
         subtract_global=False,
         batch_size=None,
+        library_sizes=None,        # several sizes in one fused scan; None if it does not apply
         **kwargs
     ):
         metric_fn = get_metric(metric)
@@ -1048,6 +1133,17 @@ class PairwiseCCM:
             predict_output_bytes = pred_bytes
             self._log_predict_output_allocation(pred_shape, pred_bytes)
 
+        fused_sizes, use_fused = [], False
+        if method == "simplex":
+            if mode == "score":
+                fused_sizes = [min(int(size), min_len - tp) for size in (library_sizes or [library_size_res])]
+            use_fused = self.__use_fused_kernel(
+                kwargs.get("backend", "auto"), mode=mode, metric_fn=metric_fn, nbrs_num=nbrs_num,
+                library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else 0,
+            )
+        if library_sizes is not None and (subtract_global or not use_fused):
+            return None
+
         # ---------- 4) indices ----------
         gen_lib = gen_smpl = None
         if seed is not None:
@@ -1115,34 +1211,45 @@ class PairwiseCCM:
                 )
             if batch_size is not None and batch_size <= 0:
                 raise ValueError("batch_size must be positive, 'auto', or None.")
-            selected_batch_size = total_samples if batch_size is None else int(batch_size)
-            selected_target_batch_size = int(batch_auto_meta["target_batch_size"])
-            selected_peak_bytes = batch_auto_meta["estimated_peak_bytes"] if auto_batch else (
-                batch_auto_meta["base_bytes"] + selected_batch_size * max(batch_auto_meta["per_sample_bytes"], 0)
-            )
-            self.logger.info(
-                "Batching policy=%s total_samples=%d batch_size=%d num_batches=%d split=%s target_batch_size=%d target_split=%s base_est=%s per_sample_est=%s budget=%s selected_batch_peak_est=%s",
-                "auto" if auto_batch else ("all-at-once" if batch_size is None else "manual"),
-                total_samples,
-                selected_batch_size,
-                max(1, int(math.ceil(total_samples / max(selected_batch_size, 1)))),
-                str(selected_batch_size < total_samples),
-                selected_target_batch_size,
-                str(selected_target_batch_size < int(Y_lib_s.shape[0])),
-                format_bytes(batch_auto_meta["base_bytes"]),
-                format_bytes(batch_auto_meta["per_sample_bytes"]),
-                format_bytes(batch_auto_meta["budget_bytes"]),
-                format_bytes(selected_peak_bytes),
-            )
-            self._log_base_over_budget(batch_auto_meta)
-            out = self.__simplex_prediction(
-                lib_indices, smpl_indices,
-                X_lib, X_sample, Y_lib_s, Y_smp_s,
-                exclusion_window, nbrs_num, metric_fn=metric_fn,
-                return_pred=return_pred, sample_batch_size=batch_size,
-                nbrs_num_max=int(nbrs_num_max),
-                target_batch_size=selected_target_batch_size,
-            )
+            out = None
+            if use_fused:
+                out = self.__fused_simplex_scores(
+                    X_lib, X_sample, Y_lib_s, Y_smp_s, lib_indices, smpl_indices,
+                    nbrs_num, fused_sizes, exclusion_window,
+                    required=kwargs.get("backend", "auto") == "fused",
+                )
+                if library_sizes is not None:
+                    return out
+                out = None if out is None else out[0]
+            if out is None:
+                selected_batch_size = total_samples if batch_size is None else int(batch_size)
+                selected_target_batch_size = int(batch_auto_meta["target_batch_size"])
+                selected_peak_bytes = batch_auto_meta["estimated_peak_bytes"] if auto_batch else (
+                    batch_auto_meta["base_bytes"] + selected_batch_size * max(batch_auto_meta["per_sample_bytes"], 0)
+                )
+                self.logger.info(
+                    "Batching policy=%s total_samples=%d batch_size=%d num_batches=%d split=%s target_batch_size=%d target_split=%s base_est=%s per_sample_est=%s budget=%s selected_batch_peak_est=%s",
+                    "auto" if auto_batch else ("all-at-once" if batch_size is None else "manual"),
+                    total_samples,
+                    selected_batch_size,
+                    max(1, int(math.ceil(total_samples / max(selected_batch_size, 1)))),
+                    str(selected_batch_size < total_samples),
+                    selected_target_batch_size,
+                    str(selected_target_batch_size < int(Y_lib_s.shape[0])),
+                    format_bytes(batch_auto_meta["base_bytes"]),
+                    format_bytes(batch_auto_meta["per_sample_bytes"]),
+                    format_bytes(batch_auto_meta["budget_bytes"]),
+                    format_bytes(selected_peak_bytes),
+                )
+                self._log_base_over_budget(batch_auto_meta)
+                out = self.__simplex_prediction(
+                    lib_indices, smpl_indices,
+                    X_lib, X_sample, Y_lib_s, Y_smp_s,
+                    exclusion_window, nbrs_num, metric_fn=metric_fn,
+                    return_pred=return_pred, sample_batch_size=batch_size,
+                    nbrs_num_max=int(nbrs_num_max),
+                    target_batch_size=selected_target_batch_size,
+                )
 
 
         else:
@@ -1915,6 +2022,51 @@ class PairwiseCCM:
             return False
         return int(nbrs_num_max) * int(y_width) > self._BMM_FAST_ELEMS
 
+    def __fused_kernel_applies(self, backend, method, metric_fn):
+        """Whether the CUDA kernels cover this kind of call, whatever its sizes."""
+        return (
+            backend != "torch" and method == "simplex"
+            and self.device.startswith("cuda")
+            and self.dtype == torch.float32 and self.compute_dtype == torch.float32
+            and get_streaming_metric_kind(metric_fn) == "corr"
+        )
+
+    def __use_fused_kernel(self, backend, *, mode, metric_fn, nbrs_num, library_sizes, sample_size):
+        """Whether the CUDA kernels can score this call."""
+        if backend not in ("auto", "torch", "fused"):
+            raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
+        applies = (
+            mode == "score" and sample_size >= 1
+            and self.__fused_kernel_applies(backend, "simplex", metric_fn)
+            and int(nbrs_num.min()) >= 1
+            and int(nbrs_num.max()) <= min(cuda_simplex.MAX_NEIGHBORS, *library_sizes)
+        )
+        if backend == "fused" and not applies:
+            raise ValueError(
+                "backend='fused' needs score_matrix on a CUDA device, float32 dtypes, metric='corr', at most "
+                f"{cuda_simplex.MAX_NEIGHBORS} neighbors, and libraries of at least nbrs_num points."
+            )
+        return applies
+
+    def __fused_simplex_scores(self, X_lib, X_sample, Y_lib, Y_sample, lib_indices, smpl_indices,
+                               nbrs_num, library_sizes, exclusion_window, required):
+        """Scores as (n_sizes, E_y, n_Y, n_X), or None when the kernels cannot be compiled here."""
+        self._release_nbr_workspace()  # only the PyTorch path uses it
+        try:
+            out = cuda_simplex.corr_scores(
+                X_lib, X_sample, Y_lib, Y_sample, lib_indices, smpl_indices,
+                nbrs_num, library_sizes, exclusion_window,
+                budget_bytes=int(self.memory_budget_gb * 1024 ** 3), logger=self.logger,
+            )
+        except cuda_simplex.KernelUnavailable as error:
+            if required:
+                raise
+            warnings.warn(f"The CUDA kernels are unavailable, so PyTorch operations are used: {error}", RuntimeWarning)
+            return None
+        if out is None:
+            raise RuntimeError(_NO_NEIGHBORS)
+        return out
+
     def _release_nbr_workspace(self):
         self._nbr_workspace = {}
 
@@ -2272,12 +2424,7 @@ class PairwiseCCM:
             sumw = w.sum(dim=2, keepdim=True)
             zero = sumw <= eps
             if zero.any():
-                raise RuntimeError(
-                    "No usable neighbors for some queries. Every candidate was "
-                    "either excluded by `exclusion_window` or non-finite. Reduce "
-                    "`exclusion_window`, increase `library_size`, or check the "
-                    "embeddings for NaN/inf values."
-                )
+                raise RuntimeError(_NO_NEIGHBORS)
             out = w.div_(sumw.clamp_min(eps)).to(self.dtype)
 
         if self._debug_enabled():

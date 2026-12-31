@@ -380,6 +380,17 @@ class Functions:
         res_X_to_Y = []
         res_Y_to_X = []
 
+        # One scan per trial covers every size when the fused kernels apply.
+        swept = None
+        if seed is not None and method == "simplex":
+            swept = self._swept_convergence(
+                X_emb, Y_emb, library_sizes, trials, int(seed),
+                sample_size=sample_size, exclusion_window=exclusion_window, tp=tp,
+                method=method, metric=metric, **kwargs
+            )
+        if swept is not None:
+            return {"library_sizes": np.array(library_sizes), "X_to_Y": swept[0], "Y_to_X": swept[1]}
+
         # Running convergence test for each subset size
         for size in library_sizes:
             res_X_to_Y_size = []
@@ -416,6 +427,22 @@ class Functions:
             "X_to_Y": np.array(res_X_to_Y),
             "Y_to_X": np.array(res_Y_to_X)
         }
+
+    def _swept_convergence(self, X_emb, Y_emb, library_sizes, trials, seed, **kwargs):
+        """Both directions as (n_sizes, trials, ...), or None to run size by size."""
+        both = []
+        for source, target, offset in ((X_emb, Y_emb, 0), (Y_emb, X_emb, 10000)):
+            runs = []
+            for t in range(trials):
+                scores = self.ccm._score_library_sizes(
+                    source, target, library_sizes, seed=seed + t + offset, **kwargs)
+                if scores is None:
+                    return None
+                runs.append(scores)
+            if not runs:
+                return None
+            both.append(np.stack(runs, axis=1))
+        return both
 
     def prediction_interval_test(
             self, 

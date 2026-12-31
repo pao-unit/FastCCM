@@ -30,3 +30,6 @@ version = { attr = "fastccm._version.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"fastccm.cuda" = ["*.cu"]

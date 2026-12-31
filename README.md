@@ -10,13 +10,15 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
+- CUDA kernels for float32 simplex correlation scores, with PyTorch as the fallback.
 
 ## Performance
 
-Average runtime over three runs on an **Apple M4 Pro 64GB CPU**. All inputs
-use `float32`.
+Average runtime over three runs. All inputs use `float32`.
 
-### CCM matrices
+### Apple M4 Pro 64GB CPU
+
+#### CCM matrices
 
 Simplex and S-Map timings with `E=5`, `exclusion_window=5`, and a 10GB
 memory budget.
@@ -28,7 +30,7 @@ memory budget.
 | 800x800, T=500 | 0.376993 | 5.922905 |
 | 100x100, T=8000 | 1.063445 | 11.787477 |
 
-### Flat arrays
+#### Flat arrays
 
 Simplex timings with `E=5`, `exclusion_window=5`, and a 16GB memory budget.
 
@@ -43,7 +45,7 @@ Simplex timings with `E=5`, `exclusion_window=5`, and a 16GB memory budget.
 | 1 | 20000 | 1000 | 0.281602 |
 | 1 | 20000 | 2000 | 0.384756 |
 
-### Single time series
+#### Single time series
 
 Simplex and S-Map self-prediction timings with `E=20`,
 `exclusion_window=10`, and a 10GB memory budget.
@@ -54,6 +56,53 @@ Simplex and S-Map self-prediction timings with `E=20`,
 | T=8000 | 0.016766 | 0.078616 |
 | T=32000 | 0.194169 | 1.255505 |
 | T=128000 | 2.788039 | 20.402604 |
+
+### NVIDIA H100 PCIe GPU
+
+The conditions are those of the CPU tables. "PyTorch" is the simplex path that
+`backend="torch"` selects, timed on the same machine.
+
+#### CCM matrices
+
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
+|---|---:|---:|---:|
+| 100x100, T=1000 | 0.002290 | 0.007262 | 0.016567 |
+| 200x200, T=1000 | 0.003175 | 0.013452 | 0.046892 |
+| 800x800, T=500 | 0.006814 | 0.036410 | 0.204154 |
+| 100x100, T=8000 | 0.011955 | 0.098313 | 0.729681 |
+
+#### Large matrices
+
+Simplex timings with `E=5`, `exclusion_window=0`, and the default 1GB memory
+budget. Best of three runs, including the construction of the embeddings.
+
+| Condition | Time (s) | Peak GPU memory (GB) |
+|---|---:|---:|
+| 20000x20000, T=4000 | 14.11 | 6.4 |
+| 40000x40000, T=1000 | 11.87 | 3.2 |
+| 80000x80000, T=200 | 11.62 | 1.3 |
+
+#### Flat arrays
+
+| Sources | Targets | T | Simplex (s) | Simplex, PyTorch (s) |
+|---:|---:|---:|---:|---:|
+| 1000 | 1 | 1000 | 0.007774 | 0.045923 |
+| 5000 | 1 | 1000 | 0.038218 | 0.246291 |
+| 20000 | 1 | 1000 | 0.147292 | 0.981447 |
+| 20000 | 1 | 2000 | 0.299360 | 2.727333 |
+| 1 | 1000 | 1000 | 0.003036 | 0.003378 |
+| 1 | 5000 | 1000 | 0.010892 | 0.010948 |
+| 1 | 20000 | 1000 | 0.042790 | 0.041618 |
+| 1 | 20000 | 2000 | 0.058953 | 0.059598 |
+
+#### Single time series
+
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
+|---|---:|---:|---:|
+| T=2000 | 0.001543 | 0.001995 | 0.001929 |
+| T=8000 | 0.001842 | 0.003351 | 0.007024 |
+| T=32000 | 0.008029 | 0.013654 | 0.082029 |
+| T=128000 | 0.073357 | 0.136928 | 1.342956 |
 
 See the full [CPU](scripts/README_CPU.md) and [GPU](scripts/README_GPU.md)
 benchmark reports for settings, ranges, and CPU-utilization results.
@@ -82,6 +131,17 @@ pip install fastccm
 pip install torch==2.10.0
 pip install fastccm
 ```
+
+### CUDA kernels
+
+On a CUDA device, `score_matrix` computes float32 simplex correlations in kernels
+that are compiled on first use. This typically takes under two seconds and needs
+no CUDA toolkit. The result is stored in `~/.cache/fastccm` (or
+`FASTCCM_CACHE_DIR`) for later runs. The kernels split the work to fit
+`memory_budget_gb` and the free GPU memory.
+
+All other calls use PyTorch, as does every call when the kernels cannot be
+compiled. Pass `backend="torch"` or `backend="fused"` to choose explicitly.
 
 ## Input format
 
