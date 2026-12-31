@@ -16,53 +16,56 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 
 Average runtime over three runs. All inputs use `float32`.
 
-### Apple M4 Pro 64GB CPU
+### Apple M2 16GB CPU, 8 threads
 
-Timed before the CPU kernel was added, so "Simplex" is the PyTorch path here.
+"PyTorch" is the simplex path that `backend="torch"` selects. S-Map always uses
+PyTorch. The memory budget is 2GB, and 4GB for the flat arrays: larger ones made
+this machine swap.
 
 #### CCM matrices
 
-Simplex and S-Map timings with `E=5`, `exclusion_window=5`, and a 10GB
-memory budget.
+Simplex and S-Map timings with `E=5` and `exclusion_window=5`.
 
-| Condition | Simplex (s) | S-Map (s) |
-|---|---:|---:|
-| 100x100, T=1000 | 0.041558 | 0.467506 |
-| 200x200, T=1000 | 0.124226 | 1.309896 |
-| 800x800, T=500 | 0.376993 | 5.922905 |
-| 100x100, T=8000 | 1.063445 | 11.787477 |
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
+|---|---:|---:|---:|
+| 100x100, T=1000 | 0.034857 | 0.109752 | 0.989429 |
+| 200x200, T=1000 | 0.076505 | 0.304579 | 2.514894 |
+| 800x800, T=500 | 0.165802 | 1.278443 | 8.798626 |
+| 100x100, T=8000 | 1.073119 | 2.778812 | 33.027999 |
 
 #### Flat arrays
 
-Simplex timings with `E=5`, `exclusion_window=5`, and a 16GB memory budget.
+Simplex timings with `E=5` and `exclusion_window=5`.
 
-| Sources | Targets | T | Time (s) |
-|---:|---:|---:|---:|
-| 1000 | 1 | 1000 | 0.244822 |
-| 5000 | 1 | 1000 | 1.290271 |
-| 20000 | 1 | 1000 | 5.385606 |
-| 20000 | 1 | 2000 | 17.392626 |
-| 1 | 1000 | 1000 | 0.016070 |
-| 1 | 5000 | 1000 | 0.069529 |
-| 1 | 20000 | 1000 | 0.281602 |
-| 1 | 20000 | 2000 | 0.384756 |
+| Sources | Targets | T | Simplex (s) | Simplex, PyTorch (s) |
+|---:|---:|---:|---:|---:|
+| 1000 | 1 | 1000 | 0.340160 | 0.661596 |
+| 5000 | 1 | 1000 | 1.709807 | 3.375876 |
+| 20000 | 1 | 1000 | 7.560214 | 15.949553 |
+| 20000 | 1 | 2000 | 19.982679 | 65.050155 |
+| 1 | 1000 | 1000 | 0.016547 | 0.023005 |
+| 1 | 5000 | 1000 | 0.075851 | 0.105237 |
+| 1 | 20000 | 1000 | 0.333413 | 0.424129 |
+| 1 | 20000 | 2000 | 0.674621 | 0.753461 |
 
 #### Single time series
 
-Simplex and S-Map self-prediction timings with `E=20`,
-`exclusion_window=10`, and a 10GB memory budget.
+Simplex and S-Map self-prediction timings with `E=20` and
+`exclusion_window=10`. On Apple silicon, FastCCM uses PyTorch by default for
+embeddings this wide (over 14 dimensions) with 2000 or more library points, so
+only the first row uses the kernel.
 
-| Condition | Simplex (s) | S-Map (s) |
-|---|---:|---:|
-| T=2000 | 0.004840 | 0.008117 |
-| T=8000 | 0.016766 | 0.078616 |
-| T=32000 | 0.194169 | 1.255505 |
-| T=128000 | 2.788039 | 20.402604 |
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
+|---|---:|---:|---:|
+| T=2000 | 0.003711 | 0.005739 | 0.015617 |
+| T=8000 | 0.034388 | 0.035062 | 0.210910 |
+| T=32000 | 0.400409 | 0.412743 | 3.410963 |
+| T=128000 | 7.158160 | 7.241219 | 56.602423 |
 
 ### AMD EPYC 9654 CPU, 10 threads
 
-The conditions are those of the tables above. "PyTorch" is the simplex path that
-`backend="torch"` selects, timed on the same machine.
+The conditions are those of the tables above, with a 10GB memory budget for the
+matrices and single series and 16GB for the flat arrays.
 
 #### CCM matrices
 
@@ -97,7 +100,7 @@ The conditions are those of the tables above. "PyTorch" is the simplex path that
 
 ### NVIDIA H100 PCIe GPU
 
-The conditions and columns are those of the tables above.
+The conditions and memory budgets are those of the EPYC tables.
 
 #### CCM matrices
 
