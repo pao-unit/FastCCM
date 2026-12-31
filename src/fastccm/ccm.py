@@ -2081,7 +2081,13 @@ class PairwiseCCM:
         n_chunks = num_lib // chunk
         head = dist[..., : n_chunks * chunk].view(n_x, n_q, n_chunks, chunk)
 
-        candidates = head.amin(-1).topk(k, dim=2, largest=False, sorted=False).indices
+        lowest = head.amin(-1)
+        if lowest.isnan().any():
+            # `amin` returns NaN for a chunk that holds one, which would hide the
+            # chunk's other points behind a single missing library row.
+            dist.nan_to_num_(nan=float("inf"), posinf=float("inf"))
+            lowest = head.amin(-1)
+        candidates = lowest.topk(k, dim=2, largest=False, sorted=False).indices
         scanned = head.gather(
             2, candidates[..., None].expand(n_x, n_q, k, chunk)
         ).reshape(n_x, n_q, k * chunk)
