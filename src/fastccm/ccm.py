@@ -49,6 +49,31 @@ def _resolve_dtype(x):
     raise ValueError(f"Unknown dtype: {x!r}")
 
 
+def _finite_column_mean(window, keep_constant=False):
+    """
+    Per-column mean of a (..., T, E) window over its finite entries, as float64
+    NumPy with the time axis kept. Columns with no finite entry get 0, and so do
+    constant ones when `keep_constant` is set.
+    """
+    if isinstance(window, torch.Tensor):
+        acc = torch.float32 if window.device.type == "mps" else torch.float64
+        mean = window.mean(dim=-2, keepdim=True, dtype=acc).cpu().numpy().astype(np.float64)
+    else:
+        mean = window.mean(axis=-2, keepdims=True, dtype=np.float64)
+    if not np.isfinite(mean).all():
+        values = window.cpu().numpy() if isinstance(window, torch.Tensor) else window
+        finite = np.isfinite(values)
+        total = np.where(finite, values, 0).sum(axis=-2, keepdims=True, dtype=np.float64)
+        mean = total / np.maximum(finite.sum(axis=-2, keepdims=True), 1)
+    if keep_constant:
+        if isinstance(window, torch.Tensor):
+            constant = (window == window[..., :1, :]).all(dim=-2, keepdim=True).cpu().numpy()
+        else:
+            constant = (window == window[..., :1, :]).all(axis=-2, keepdims=True)
+        mean = np.where(constant, 0.0, mean)
+    return mean
+
+
 class _NeighborLibrary:
     """
     The library side of `torch.cdist(..., "use_mm_for_euclid_dist")`, hoisted out
@@ -672,7 +697,10 @@ class PairwiseCCM:
             )
 
         # ---------- 4) sampling ----------
-        X_nodes = self.__get_random_sample(X_emb, min_len, x_indices, num_ts_X, max_E_X)
+        X_nodes = self.__get_random_sample(
+            X_emb, min_len, x_indices, num_ts_X, max_E_X,
+            shift=self.__source_shift(X_emb, min_len, max_E_X),
+        )
         Y_nodes = self.__get_random_sample(Y_emb, min_len, y_indices, num_ts_Y, max_E_Y)
 
         sample_batch_size = self.__resolve_moran_batch_size(
@@ -1060,14 +1088,22 @@ class PairwiseCCM:
             smpl_indices = torch.arange(min_len_pred, device=self.device)  # same as original
 
         # ---------- 5) sampling ----------
+        # A ridge penalty also shrinks the intercept, so it is the one setting
+        # whose result depends on where the source is centred.
+        x_shift = None
+        if not (method == "smap" and global_ridge > 0.0):
+            x_shift = self.__source_shift(
+                X_lib_list, min_len if mode == "score" else min_len_lib, max_E_X,
+                keep_constant=(method == "smap"),
+            )
         if mode == "score":
-            X_lib    = self.__get_random_sample(X_lib_list, min_len, lib_indices,  num_ts_X, max_E_X)
-            X_sample = self.__get_random_sample(X_lib_list, min_len, smpl_indices, num_ts_X, max_E_X)
+            X_lib    = self.__get_random_sample(X_lib_list, min_len, lib_indices,  num_ts_X, max_E_X, shift=x_shift)
+            X_sample = self.__get_random_sample(X_lib_list, min_len, smpl_indices, num_ts_X, max_E_X, shift=x_shift)
             Y_lib_s  = self.__get_random_sample(Y_lib_list, min_len, lib_indices + tp,  num_ts_Y, max_E_Y)
             Y_smp_s  = self.__get_random_sample(Y_lib_list, min_len, smpl_indices + tp, num_ts_Y, max_E_Y)
         else:
-            X_lib    = self.__get_random_sample(X_lib_list,   min_len_lib,  lib_indices,      num_ts_X, max_E_X)
-            X_sample = self.__get_random_sample(X_sample_list,min_len_pred, smpl_indices,     num_ts_X, max_E_X)
+            X_lib    = self.__get_random_sample(X_lib_list,   min_len_lib,  lib_indices,      num_ts_X, max_E_X, shift=x_shift)
+            X_sample = self.__get_random_sample(X_sample_list,min_len_pred, smpl_indices,     num_ts_X, max_E_X, shift=x_shift)
             Y_lib_s  = self.__get_random_sample(Y_lib_list,   min_len_lib,  lib_indices + tp, num_ts_Y, max_E_Y)
             Y_smp_s  = None
 
@@ -1644,36 +1680,67 @@ class PairwiseCCM:
         return torch.randperm(num_points, device=self.device, generator=generator)[:sample_len]
 
 
-    def __get_random_sample(self, X, min_len, indices, dim, max_E):
+    def __source_shift(self, X, min_len, max_E, keep_constant=False):
+        """
+        Mean of every source column, as a (num_series, 1, max_E) float64 array.
+
+        Squared distances are evaluated as ||q||^2 + ||p||^2 - 2 q.p, which
+        cancels catastrophically in float32 once a series' mean is large against
+        its spread. Distances and intercept models do not depend on the shift,
+        so it is removed while the data still has its input precision.
+
+        S-Map passes `keep_constant`: a constant column moved to zero would turn
+        its nearly singular normal matrix into an exactly singular one, and the
+        solve would then raise for the whole batch.
+        """
+        if isinstance(X, (torch.Tensor, np.ndarray)) and X.ndim == 3:
+            return _finite_column_mean(X[:, -min_len:, :], keep_constant)
+        shift = np.zeros((len(X), 1, int(max_E)), dtype=np.float64)
+        for i, Xi in enumerate(X):
+            window = Xi[-min_len:]
+            if not isinstance(window, torch.Tensor):
+                window = np.asarray(window)
+            shift[i, :, :window.shape[-1]] = _finite_column_mean(window, keep_constant)
+        return shift
+
+    @staticmethod
+    def __subtract_shift(block, shift):
+        """`block - shift` in the block's own precision (float64 for integers)."""
+        if isinstance(block, torch.Tensor):
+            if not block.is_floating_point():
+                block = block.to(torch.float32 if block.device.type == "mps" else torch.float64)
+            return block - torch.as_tensor(shift, dtype=block.dtype, device=block.device)
+        if not np.issubdtype(block.dtype, np.floating):
+            block = block.astype(np.float64)
+        return block - shift.astype(block.dtype, copy=False)
+
+    def __get_random_sample(self, X, min_len, indices, dim, max_E, shift=None):
+        """
+        Rows `indices` of every series' last `min_len` steps, zero-padded to
+        `max_E`, with `shift` (see `__source_shift`) removed before the cast to
+        the working dtype.
+        """
         if dim > 0 and self.__can_stack_sample_block(X, min_len, max_E):
-            if isinstance(X, torch.Tensor):
-                stacked = X[:, -min_len:, :].to(device=self.device, dtype=self.dtype, copy=False)
-            elif isinstance(X, np.ndarray):
-                stacked = torch.as_tensor(X[:, -min_len:, :], device=self.device, dtype=self.dtype)
+            if isinstance(X, (torch.Tensor, np.ndarray)):
+                stacked = X[:, -min_len:, :]
+            elif isinstance(X[0], torch.Tensor):
+                stacked = torch.stack([Xi[-min_len:] for Xi in X], dim=0)
             else:
-                first = X[0]
-                if isinstance(first, torch.Tensor):
-                    stacked = torch.stack(
-                        [Xi[-min_len:] for Xi in X],
-                        dim=0,
-                    ).to(device=self.device, dtype=self.dtype, copy=False)
-                else:
-                    stacked_np = np.stack(
-                        [np.asarray(Xi[-min_len:]) for Xi in X],
-                        axis=0,
-                    )
-                    stacked = torch.as_tensor(stacked_np, device=self.device, dtype=self.dtype)
-            return torch.index_select(stacked, 1, indices)
+                stacked = np.stack([np.asarray(Xi[-min_len:]) for Xi in X], axis=0)
+            if shift is not None:
+                stacked = self.__subtract_shift(stacked, shift)
+            return torch.index_select(self.__to_tensor(stacked), 1, indices)
 
         X_buf = torch.zeros((dim, indices.shape[0], max_E),device=self.device, dtype=self.dtype)
 
         for i in range(dim):
-            Xi_src = X[i]
-            if isinstance(Xi_src, torch.Tensor):
-                Xi = Xi_src.to(device=self.device, dtype=self.dtype, copy=False)[-min_len:]
-            else:
-                Xi = torch.as_tensor(Xi_src[-min_len:], device=self.device, dtype=self.dtype)
-            X_buf[i, :, :X[i].shape[-1]] = Xi[indices]
+            Xi = X[i][-min_len:]
+            if not isinstance(Xi, torch.Tensor):
+                Xi = np.asarray(Xi)
+            width = Xi.shape[-1]
+            if shift is not None:
+                Xi = self.__subtract_shift(Xi, shift[i, :, :width])
+            X_buf[i, :, :width] = self.__to_tensor(Xi)[indices]
 
         return X_buf
 
@@ -2152,7 +2219,9 @@ class PairwiseCCM:
 
 
     def __get_local_weights(self, lib, sublib, subset_idx, sample_idx, exclusion_rad, theta):
-        dist = self._cdist(sublib, lib)
+        # Already centred unless a ridge penalty is in play; see __source_shift.
+        centre = lib.nanmean(dim=1, keepdim=True).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+        dist = self._cdist(sublib - centre, lib - centre)
         if theta == None:
             weights = dist.neg_().exp_()
         else:

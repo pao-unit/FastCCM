@@ -58,6 +58,8 @@ def paired_embedding_scores(
     original grid-wide padding and neighbor count to preserve tie behavior.
     Sampling uses the same common suffix and device RNG as score_matrix.
     """
+    from ..ccm import _finite_column_mean
+
     device = ccm.device
     n_time, n_series = x.shape
     grid = np.array([(e, tau) for tau in tau_range for e in E_range])
@@ -142,8 +144,11 @@ def paired_embedding_scores(
     output = np.empty((n_series, horizons_count, g), dtype=np.float32)
     for start in range(0, n_series, series_chunk):
         stop = min(start + series_chunk, n_series)
-        raw_x = torch.as_tensor(np.ascontiguousarray(x[:, start:stop].T),
-                                device=device, dtype=ccm.dtype)
+        # Remove each series' mean before the cast: float32 distances cancel
+        # when it is large against the spread. Correlations do not depend on it.
+        block = np.ascontiguousarray(x[:, start:stop].T)
+        block = block - _finite_column_mean(block[..., None])[..., 0]
+        raw_x = torch.as_tensor(block, device=device, dtype=ccm.dtype)
         raw_y = raw_x if y is x else torch.as_tensor(
             np.ascontiguousarray(y[:, start:stop].T), device=device, dtype=ccm.dtype)
         n = stop - start
