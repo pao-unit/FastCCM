@@ -501,12 +501,12 @@ class PairwiseCCM:
             chunking on CPU.
             When this argument is omitted, the auto policy is used by default.
         backend : {"auto", "torch", "fused"}, optional
-            "fused" predicts float32 series in the compiled CUDA kernels that
+            "fused" predicts float32 series in the compiled kernels that
             `score_matrix` uses, without the batch sizes or the `xtwx_precompute`
-            and `xtwy_precompute` options. Results too large for
+            and `xtwy_precompute` options. On CUDA, results too large for
             `memory_budget_gb` or the free GPU memory are put together on the CPU.
-            "auto" uses a kernel where it applies, and PyTorch otherwise, as on the
-            CPU; "fused" raises if it cannot run.
+            "auto" uses a kernel where it applies and is faster, and PyTorch
+            otherwise; "fused" raises if it cannot run.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -1151,7 +1151,7 @@ class PairwiseCCM:
         points = (min_len if mode == "score" else min_len_lib) - tp
         fused_sizes = [min(int(size), points) for size in (library_sizes or [library_size_res])]
         use_fused = self.__use_fused_kernel(
-            kwargs.get("backend", "auto"), method=method, mode=mode, metric=metric,
+            kwargs.get("backend", "auto"), method=method, metric=metric,
             library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else min_len_pred,
             **({"x_dims": x_dims, "nbrs_num": nbrs_num} if method == "simplex" else {"theta": theta}),
         )
@@ -1181,11 +1181,18 @@ class PairwiseCCM:
             # These kernels take the rows as loaded and centre them themselves: PyTorch
             # operations in between would wake threads that then slow them down.
             self.logger.info("%s backend=fused library_sizes=%s", method, str(fused_sizes))
-            rows = (
-                *self.__load_rows(X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X),
-                *self.__load_rows(Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y),
-                lib_indices, smpl_indices, x_dims,
-            )
+            if mode == "score":
+                rows = (
+                    *self.__load_rows(X_lib_list, min_len, [lib_indices, smpl_indices], num_ts_X, max_E_X),
+                    *self.__load_rows(Y_lib_list, min_len, [lib_indices + tp, smpl_indices + tp], num_ts_Y, max_E_Y),
+                )
+            else:
+                rows = (
+                    *self.__load_rows(X_lib_list, min_len_lib, [lib_indices], num_ts_X, max_E_X),
+                    *self.__load_rows(X_sample_list, min_len_pred, [smpl_indices], num_ts_X, max_E_X),
+                    *self.__load_rows(Y_lib_list, min_len_lib, [lib_indices + tp], num_ts_Y, max_E_Y), None,
+                )
+            rows += (lib_indices, smpl_indices, x_dims)
             if method == "simplex":
                 fused_out = fused_simplex.scores(*rows, nbrs_num, fused_sizes, exclusion_window, metric)
             else:
@@ -2080,14 +2087,14 @@ class PairwiseCCM:
             and self.dtype == torch.float32 and self.compute_dtype == torch.float32
         )
 
-    def __use_fused_kernel(self, backend, *, method, mode, metric, library_sizes, sample_size,
+    def __use_fused_kernel(self, backend, *, method, metric, library_sizes, sample_size,
                            x_dims=None, nbrs_num=None, theta=None):
         """Whether the kernel of this device can score this call and, for "auto", should."""
         if backend not in ("auto", "torch", "fused"):
             raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
         cuda = self.device.startswith("cuda")
         applies = (
-            (mode == "score" or cuda) and sample_size >= 1 and min(library_sizes) >= 1
+            sample_size >= 1 and min(library_sizes) >= 1
             and self.__fused_kernel_applies(backend, method, metric)
         )
         if method == "smap":
@@ -2102,15 +2109,15 @@ class PairwiseCCM:
             limits = f"libraries of at least nbrs_num points (on CUDA at most {cuda_simplex.MAX_NEIGHBORS} neighbors)"
         if backend == "fused" and not applies:
             raise ValueError(
-                "backend='fused' needs float32 dtypes, a CUDA device (score_matrix also takes "
-                f"device='cpu' with the compiled extensions), and {limits}."
+                "backend='fused' needs float32 dtypes, either a CUDA device or device='cpu' "
+                f"with the compiled extensions, and {limits}."
             )
         if (backend == "auto" and applies and method == "simplex" and metric != "dcorr"
                 and not cuda and _MATRIX_UNIT and len(library_sizes) == 1):
-            # Distances dominate wide embeddings over long libraries, and there
-            # Apple's matrix unit runs torch's matmul 10-20% faster.
-            wide = sum(x_dims) / len(x_dims) > 14
-            return not (wide and library_sizes[0] >= 2000)
+            # Distances dominate very wide embeddings over long libraries, and
+            # there Apple's matrix unit makes torch's matmul up to twice as fast.
+            wide = sum(x_dims) / len(x_dims) > 25
+            return not (wide and library_sizes[0] >= 5000)
         return applies
 
     def __cuda_scores(self, kernel, *args, required):

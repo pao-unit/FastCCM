@@ -50,16 +50,16 @@ Simplex timings with `E=5` and `exclusion_window=5`.
 #### Single time series
 
 Simplex and S-Map self-prediction timings with `E=20` and
-`exclusion_window=10`. On Apple silicon, simplex uses PyTorch by default for
-embeddings this wide (over 14 dimensions) with 2000 or more library points, so
-only its first row uses the kernel.
+`exclusion_window=10`. The simplex columns average 3 to 60 runs from one session.
+On Apple silicon, simplex uses PyTorch by default for embeddings of more than 25
+dimensions with 5000 or more library points, where it is faster than the kernel.
 
 | Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
 |---|---:|---:|---:|---:|
-| T=2000 | 0.003711 | 0.005739 | 0.008511 | 0.015617 |
-| T=8000 | 0.034388 | 0.035062 | 0.092184 | 0.210910 |
-| T=32000 | 0.400409 | 0.412743 | 1.634865 | 3.410963 |
-| T=128000 | 7.158160 | 7.241219 | 31.641426 | 56.602423 |
+| T=2000 | 0.004406 | 0.006045 | 0.008511 | 0.015617 |
+| T=8000 | 0.036399 | 0.038137 | 0.092184 | 0.210910 |
+| T=32000 | 0.372246 | 0.427780 | 1.634865 | 3.410963 |
+| T=128000 | 6.233242 | 6.492920 | 31.641426 | 56.602423 |
 
 See the full [CPU](scripts/README_CPU.md) and [GPU](scripts/README_GPU.md)
 benchmark reports for settings, ranges, and CPU-utilization results.
@@ -91,13 +91,12 @@ pip install fastccm
 
 ### Compiled kernels
 
-`score_matrix` computes float32 simplex and S-Map scores in compiled kernels on
-the CPU and on CUDA devices, for every metric. All other calls use PyTorch, as
-does every call when the kernel is not available. Pass `backend="torch"` or
-`backend="fused"` to choose explicitly. For `metric="dcorr"` the kernels store
-no tables of distances, so it also works for large matrices and long series.
-
-`predict_matrix` uses the CUDA kernels as well. On the CPU it uses PyTorch.
+`score_matrix` and `predict_matrix` compute float32 simplex and S-Map in compiled
+kernels on the CPU and on CUDA devices, for every metric. All other calls use
+PyTorch, as does every call when the kernel is not available. Pass
+`backend="torch"` or `backend="fused"` to choose explicitly. For
+`metric="dcorr"` the kernels store no tables of distances, so it also works for
+large matrices and long series.
 
 - **CPU:** installing from source compiles the kernels when a C compiler is
   available. Without one, the install still succeeds. The S-Map kernel needs GCC

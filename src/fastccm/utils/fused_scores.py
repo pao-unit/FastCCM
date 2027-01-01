@@ -1,6 +1,7 @@
 """
 What the CPU kernels share: splitting the work over threads, and turning what
-the kernels keep of their predictions into scores.
+the kernels keep of their predictions into scores or into `predict_matrix`'s
+result.
 
 Everything around the kernels is NumPy on purpose. PyTorch hands even small
 operations to its whole thread pool, and those threads keep spinning afterwards.
@@ -22,6 +23,10 @@ except ImportError:  # no compiler at install time: callers keep the torch path
 # Multiply-adds that keep a thread busy long enough to be worth starting.
 _WORK_PER_THREAD = 4_000_000  # about 1 ms
 _KEPT_BYTES = 1 << 28  # predictions held at once for a metric that needs all of them
+_TILE_BYTES = 1 << 21  # predictions a thread collects before it lays them out in the result
+_LINE = 16  # floats in a cache line
+
+PREDICTIONS = 3  # what kernels keep for "dcorr" and to return predictions: every one of them
 
 
 def available(metric):
@@ -35,6 +40,18 @@ def float32(block):
 def _blocks(total, parts):
     edges = np.linspace(0, total, min(total, parts) + 1).astype(int)
     return list(zip(edges[:-1].tolist(), edges[1:].tolist()))
+
+
+def _thread_count(work):
+    return max(1, min(torch.get_num_threads(), work // _WORK_PER_THREAD))
+
+
+def _in_threads(threads, compute):
+    """`compute(each)`, where `each` is a `map` over this many threads that returns a list."""
+    if threads == 1:
+        return compute(lambda f, *args: list(map(f, *args)))
+    with ThreadPoolExecutor(threads) as pool:
+        return compute(lambda f, *args: list(pool.map(f, *args)))
 
 
 def _scores_from_sums(metric, sums, truth, n, *, eps=1e-12, neg_nrmse_T=0.5):
@@ -72,17 +89,18 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
     Scores as an array with shape (n_sizes, E_y, n_Y, n_X), or None if some query
     has no usable neighbor. "neg_nrmse" has one score for all of E_y.
 
-    `run(x0, x1, task, keep, out)` runs a kernel for the sources [x0, x1), on a
-    `task` of (first, last) source among them and (first, last) query. It adds to
-    or fills `out` as `keep` says, and returns False if a query has no usable
-    neighbor. `y_query` holds the targets, [query][series * E_y], and `work`
-    estimates the multiply-adds of all tasks.
+    `run(sources, queries, task, keep, out)` runs a kernel for these slices of the
+    sources and the queries, on a `task` of (first, last) source and (first, last)
+    query among them. It adds to or fills `out` as `keep` says, and returns False
+    if a query has no usable neighbor. `y_query` holds the targets,
+    [query][series * E_y], and `work` estimates the multiply-adds of all tasks.
     """
     n_query, n_y = y_query.shape
     keep, n_sums = KERNEL_KEEPS[metric]
     if metric == "dcorr":
         work += 2 * n_sizes * n_x * n_y * n_query ** 2
-    threads = max(1, min(torch.get_num_threads(), work // _WORK_PER_THREAD))
+    threads = _thread_count(work)
+    everything = slice(None)
 
     def split(count):  # sources, or too few of them to go around: queries
         if count >= 2 * threads:
@@ -96,7 +114,7 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
             outputs = [np.zeros(shape)] * len(tasks)
         else:
             outputs = [np.zeros(shape) for _ in tasks]
-        if not all(each(lambda task, out: run(0, n_x, task, keep, out), tasks, outputs)):
+        if not all(each(lambda task, out: run(everything, everything, task, keep, out), tasks, outputs)):
             return None
         total = outputs[0] if n_x >= 2 * threads else sum(outputs)
         truth = None
@@ -112,7 +130,7 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
         for x0 in range(0, n_x, step):
             x1 = min(n_x, x0 + step)
             kept = np.empty((n_sizes, x1 - x0, n_query, n_y), dtype=np.float32)
-            if not all(each(lambda task: run(x0, x1, task, keep, kept), split(x1 - x0))):
+            if not all(each(lambda task: run(slice(x0, x1), everything, task, keep, kept), split(x1 - x0))):
                 return None
             rows = n_sizes * (x1 - x0)
             part = np.empty((n_y // e_y, rows), dtype=np.float32)
@@ -121,12 +139,39 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
             out[:, x0:x1] = part.T.reshape(n_sizes, x1 - x0, -1, 1)  # the same score for every dimension
         return out
 
-    compute = distance_correlations if metric == "dcorr" else sums
-    if threads == 1:
-        out = compute(lambda f, *args: list(map(f, *args)))
-    else:
-        with ThreadPoolExecutor(threads) as pool:
-            out = compute(lambda f, *args: list(pool.map(f, *args)))
+    out = _in_threads(threads, distance_correlations if metric == "dcorr" else sums)
     if out is None:
         return None
     return out.transpose(0, 3, 2, 1).astype(np.float32, order="C")
+
+
+def predict(run, n_x, n_query, y_shift, e_y, work):
+    """
+    Predictions as an array with shape (1, n_query, E_y, n_Y, n_X), or None if
+    some query has no usable neighbor.
+
+    `run` and `work` are as in `score`. `y_shift` is what the targets were moved
+    by, one value per column, and is added to the predictions again.
+    """
+    n_y = y_shift.size
+    threads = _thread_count(work)
+    out = np.empty((1, n_query, e_y, n_y // e_y, n_x), dtype=np.float32)
+    y_shift = float32(y_shift).reshape(-1, e_y).T[:, :, None]
+
+    # Kernels predict source by source, and the result has neighboring sources
+    # next to each other. Tiles of a cache line of sources fill it line by line.
+    sources = _blocks(n_x, -(-n_x // _LINE))
+    wanted = threads if n_x < 2 * threads else 4 * threads
+    tiles = -(-4 * min(n_x, _LINE) * n_query * n_y // _TILE_BYTES)
+    queries = _blocks(n_query, max(tiles, -(-wanted // len(sources))))
+
+    def fill(tile):
+        (x0, x1), (q0, q1) = tile
+        kept = np.empty((x1 - x0, q1 - q0, n_y), dtype=np.float32)
+        usable = run(slice(x0, x1), slice(q0, q1), (0, x1 - x0, 0, q1 - q0), PREDICTIONS, kept)
+        kept = kept.reshape(x1 - x0, q1 - q0, -1, e_y).transpose(1, 3, 2, 0)
+        np.add(kept, y_shift, out=out[0, q0:q1, :, :, x0:x1])
+        return usable
+
+    done = _in_threads(threads, lambda each: each(fill, [(x, q) for q in queries for x in sources]))
+    return out if all(done) else None

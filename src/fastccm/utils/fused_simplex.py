@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from .centre import column_shift
-from .fused_scores import float32, score
+from .fused_scores import PREDICTIONS, float32, predict, score
 
 try:
     from .. import _fused
@@ -22,7 +22,8 @@ def scores(X_lib, X_sample, Y_lib, Y_sample, lib_idx, sample_idx,
            x_dims, nbrs_num, library_sizes, exclusion_rad, metric):
     """
     Scores with shape (n_sizes, E_y, n_Y, n_X), or None if some query has no
-    usable neighbor.
+    usable neighbor. If `Y_sample` is None, these are the predictions for a single
+    library size instead, with shape (1, n_query, E_y, n_Y, n_X).
 
     Inputs are CPU tensors shaped (series, time, width), as sampled: every
     column's mean is removed here, while it still has the input's precision.
@@ -41,21 +42,25 @@ def scores(X_lib, X_sample, Y_lib, Y_sample, lib_idx, sample_idx,
     x_query = float32(X_sample.numpy() - x_shift.transpose(0, 2, 1))
     y_lib = Y_lib.numpy()
     y_shift = column_shift(y_lib, axis=1)
-    y_lib, y_query = (float32((block - y_shift).transpose(1, 0, 2)).reshape(-1, n_y)
-                      for block in (y_lib, Y_sample.numpy()))
+    y_lib, y_query = (None if block is None else float32((block - y_shift).transpose(1, 0, 2)).reshape(-1, n_y)
+                      for block in (y_lib, None if Y_sample is None else Y_sample.numpy()))
 
     order = np.argsort(np.asarray(library_sizes), kind="stable")
     sizes = np.asarray(library_sizes, dtype=np.int64)[order]
     n_sizes = len(sizes)
     dims, nbrs = (np.asarray(values, dtype=np.int64) for values in (x_dims, nbrs_num))
-    times = [np.ascontiguousarray(idx.numpy(), dtype=np.int64) for idx in (lib_idx, sample_idx)]
+    lib_time, query_time = (np.ascontiguousarray(idx.numpy(), dtype=np.int64) for idx in (lib_idx, sample_idx))
     exclusion = -1 if exclusion_rad is None else max(-1, int(exclusion_rad))
 
-    def run(x0, x1, task, keep, out):
-        shape = (x1 - x0, e_max, n_lib, n_query, n_y, n_sizes, exclusion)
-        return _fused.run(x_lib[x0:x1], x_query[x0:x1], y_lib, y_query, dims[x0:x1], nbrs[x0:x1], sizes,
-                          *times, out, shape, task, keep)
+    def run(sources, queries, task, keep, out):
+        rows = float32(x_query[sources, queries])
+        shape = (len(rows), e_max, n_lib, rows.shape[1], n_y, n_sizes, exclusion)
+        return _fused.run(x_lib[sources], rows, y_lib, b"" if keep == PREDICTIONS else y_query, dims[sources],
+                          nbrs[sources], sizes, lib_time, query_time[queries], out, shape, task, keep)
 
     work = n_query * (n_lib * int(np.sum(x_dims)) + n_sizes * (n_y * int(nbrs.sum()) + n_x * _LIST_WORK))
+    if Y_sample is None:
+        found = predict(run, n_x, n_query, y_shift, e_y, work)
+        return None if found is None else torch.from_numpy(found)
     found = score(run, metric, n_sizes, n_x, y_query, e_y, work)
     return None if found is None else torch.from_numpy(found[np.argsort(order)])

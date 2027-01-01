@@ -205,7 +205,7 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
     want[0] = job.n_x * job.e_max * job.n_lib * 4;
     want[1] = job.n_x * job.n_query * job.e_max * 4;
     want[2] = job.n_lib * job.n_y * 4;
-    want[3] = job.n_query * job.n_y * 4;
+    want[3] = job.keep == PREDICTIONS ? 0 : job.n_query * job.n_y * 4; /* then not read */
     want[4] = want[5] = job.n_x * 8;
     want[6] = job.n_sizes * 8;
     want[7] = job.n_lib * 8;
