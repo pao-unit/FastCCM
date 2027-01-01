@@ -16,6 +16,7 @@ import torch
 
 from .batches import MAX_GRID, BatchedScorer, KernelUnavailable, load_program  # noqa: F401
 from .program import max_shared_bytes
+from .tree import Tree
 
 MAX_NEIGHBORS = 64
 
@@ -26,10 +27,12 @@ _PREDICT_BLOCKS = 16384  # pairs of a source and a block of columns aimed for in
 _SHARED_BLOCKS = 1024  # blocks aimed for in one `predict_shared` launch
 _RUN = 256  # queries per float32 sum in the kernels
 _COLLECTED = 8  # candidates a thread collects before it sorts them in
+_PROBED = 8  # sources that tell whether trees are worth growing for the others of a batch
+_WORTH = 0.5  # of the leaves: where a tree makes queries read more of them, a scan is faster
 
 
 def scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-           nbrs_num, library_sizes, exclusion_window, metric, budget_bytes, logger):
+           nbrs_num, library_sizes, exclusion_window, metric, neighbor_search="auto", *, budget_bytes, logger):
     """
     Scores with shape (n_sizes, E_y, n_Y, n_X), or None if some query has no
     usable neighbor. "neg_nrmse" has one score for all of E_y. Large results are
@@ -39,12 +42,16 @@ def scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
     Inputs are centred float32 tensors on the GPU, shaped (series, time, width).
     Each entry of `library_sizes` scores the library made of that many leading
     rows of `X_lib` and `Y_lib`, so all sizes share one scan.
+
+    `neighbor_search` only affects speed: "scan" compares queries with the whole
+    library, "tree" uses k-d trees, and "auto" trees where they pay off. Where a
+    tree does not fit the memory, the library is scanned.
     """
     order = np.argsort(np.asarray(library_sizes), kind="stable")
     sizes = [int(library_sizes[i]) for i in order]
     with torch.cuda.device(X_lib.device):
         out = _Scorer(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-                      nbrs_num, sizes, exclusion_window, metric, budget_bytes, logger).run()
+                      nbrs_num, sizes, exclusion_window, metric, neighbor_search, budget_bytes, logger).run()
     if out is None or np.array_equal(order, np.arange(len(order))):
         return out
     return out[torch.as_tensor(np.argsort(order), device=out.device)]
@@ -52,7 +59,7 @@ def scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
 
 class _Scorer(BatchedScorer):
     def __init__(self, X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-                 nbrs_num, sizes, exclusion_window, metric, budget_bytes, logger):
+                 nbrs_num, sizes, exclusion_window, metric, neighbor_search, budget_bytes, logger):
         super().__init__(X_lib, X_query, Y_lib, Y_query, budget_bytes, len(sizes), metric, logger)
         if self.predicting:
             self._centre_library()
@@ -78,8 +85,19 @@ class _Scorer(BatchedScorer):
                        for start, stop, end in zip(starts, sizes, ends)]
         self.ends = torch.as_tensor(ends, dtype=torch.int32, device=self.device)
         self.lib_time = self._padded(
-            lib_time.int(), torch.zeros(4 * self.n_fours, dtype=torch.int32, device=self.device), 0)
+            lib_time.int(), torch.full((4 * self.n_fours,), -1, dtype=torch.int32, device=self.device), 0)
         self.query_time = query_time.int().contiguous()
+
+        self.search, self.tree_rows = neighbor_search, 4 * int(ends.sum())
+        self.query_of_row, self.sorts_queries = None, self.predicting
+        if neighbor_search == "auto" and not self._trees_may_pay(self.n_x):
+            self.search = "scan"
+        elif neighbor_search != "scan" and not self.predicting:
+            self.query_of_row = self._queries_in_library()
+            self.sorts_queries = self.query_of_row is None
+        # Trees of one source, for all sizes, with the order of its queries.
+        self.tree_bytes = 0 if self.search == "scan" else 4 * self.n_q + sum(
+            Tree.bytes(4 * int(end), self.width)[0] for end in ends)
 
         # Libraries that are short enough stay in shared memory for eight target
         # columns per thread that shares a source.
@@ -96,8 +114,9 @@ class _Scorer(BatchedScorer):
         """How many of the `left` sources, of the queries and of the target columns to handle at once."""
         lib_rows, room = 4 * self.n_fours, self.allowance
         if self.predicting:
-            return self._plan_predictions(left, 8 * lib_rows * self.width, 8 * self.k_even + 4 * self.width,
-                                          8 * lib_rows, self.queries_per_block)
+            return self._plan_predictions(
+                left, 8 * lib_rows * self.width + self.tree_bytes, 8 * self.k_even + 4 * self.width,
+                8 * lib_rows, self.queries_per_block)
 
         def column_bytes(columns, queries):  # twice, as they are copied while being laid out
             return 8 * -(-columns // 32) * 32 * (lib_rows + queries + self.keeps_all * self.n_q)
@@ -109,7 +128,7 @@ class _Scorer(BatchedScorer):
         # Many sources at a time share the target columns in the GPU's caches, so
         # these come first and then as many columns as still fit.
         def source_bytes(columns):  # its library is copied before there is anything else
-            return library / 2 + max(library / 2, table_row * self.n_q + pair * columns)
+            return self.tree_bytes + library / 2 + max(library / 2, table_row * self.n_q + pair * columns)
 
         def fitting(columns):  # sources next to these columns
             return max(0, int((room - column_bytes(columns, self.n_q)) // source_bytes(columns)))
@@ -130,7 +149,8 @@ class _Scorer(BatchedScorer):
         # Not even one source fits: take its queries in parts, adding up the sums.
         step = self.queries_per_block
         columns = min(self.n_y, max(_COLUMNS, int(room / 3 / (pair + 8 * (lib_rows + step)))))
-        rest = room - library - pair * columns - 8 * self.n_sums * self.n_sizes * self.n_y - column_bytes(columns, 0)
+        rest = room - library - self.tree_bytes - pair * columns - column_bytes(columns, 0)
+        rest -= 8 * self.n_sums * self.n_sizes * self.n_y
         queries = int(rest // (table_row + 4 * self.width + 8 * columns)) // step * step
         return 1, min(self.n_q, max(step, queries)), columns
 
@@ -163,9 +183,107 @@ class _Scorer(BatchedScorer):
             return 0
         return lanes
 
+    def _search_costs(self, n_x):
+        """Roughly the time to scan the library for `n_x` sources and the time to grow trees, in ms on an H100."""
+        rows = 4 * self.n_fours
+        scan = 1e-6 * n_x * self.n_q * (0.8 + 1.7e-4 * self.width * rows)
+        # Queries that are not in the library are sorted like one more tree.
+        trees, points = self.n_sizes, self.tree_rows
+        if self.sorts_queries:
+            trees, points = trees + 1, points + self.n_q
+        grow = trees + 1e-6 * n_x * points * (0.7 + 0.15 * self.width)
+        return max(scan, 9e-5 * rows / self.split), grow
+
+    def _trees_may_pay(self, n_x):
+        scan, grow = self._search_costs(n_x)
+        return self.n_q >= 64 and scan > 2.5 * grow
+
+    def _queries_in_library(self):
+        """The query made from the same time as each library row, or -1, or None if some query is not in the library."""
+        latest = int(torch.maximum(self.lib_time.max(), self.query_time.max()))
+        query_at = self.lib_time.new_full((latest + 2,), -1)  # the last entry is for padding, where lib_time is -1
+        query_at[self.query_time.long()] = torch.arange(self.n_q, dtype=torch.int32, device=self.device)
+        query_of_row = query_at[self.lib_time.long()]
+        return query_of_row if int((query_of_row >= 0).sum()) == self.n_q else None
+
+    def _grow(self, library):
+        """Trees over the library [source][row][width], one for each size, or None if they do not fit."""
+        trees = []
+        for end in self.ends.tolist():
+            kept, work = Tree.bytes(4 * end, self.width)
+            if self._room() < kept * len(library) + work:
+                return None
+            trees.append(Tree(library[:, :4 * end], self._room() - kept * len(library)))
+        return trees
+
+    def _order(self, trees, sources, q0, q1):
+        """The queries [q0, q1) of these sources in the order of the trees."""
+        return trees[-1].order_of(self.X_query[sources, q0:q1], self.query_of_row, q0, self._room())
+
+    def _launch_trees(self, trees, which, queries, order, query_time, nbrs, table, by_query, probe=0):
+        """Search the trees of the sources `which`. A `probe` returns how many leaves each packet reads, on average."""
+        program = load_program("tree.cu", E=self.width, K=self.k, CAP=_COLLECTED)
+        n_x, n_order = order.shape
+        opened = torch.zeros(n_x, dtype=torch.int32, device=self.device)
+        for z, tree in enumerate(trees):
+            program.launch(
+                "search_tree", (-(-n_order * max(1, probe) // _SEARCH_BLOCK), len(which)), _SEARCH_BLOCK,
+                tree.points, tree.rows, tree.boxes, tree.tops, which, queries, order, self.lib_time, query_time,
+                nbrs, table, self.failed, opened, tree.n_groups, tree.n_tops, n_x, queries.shape[1], n_order,
+                self.k_even, self.exclusion, int(by_query), z, self.n_sizes, probe,
+                shared=8 * _COLLECTED * _SEARCH_BLOCK)
+        return opened / (n_order / 32)
+
+    def _leaves_read(self, trees, sources, order):
+        """Which part of the largest tree a packet of queries reads, for each source, from a few packets."""
+        n_x, n_q = order.shape
+        packets = n_q // 32
+        step = max(1, packets // max(2, -(-32 // n_x)))
+        some = order[:, :32 * packets].view(n_x, packets, 32)[:, step // 2::step].reshape(n_x, -1).contiguous()
+        opened = self._launch_trees(
+            trees, torch.arange(n_x, dtype=torch.int32, device=self.device), self.X_query[sources, :n_q].contiguous(),
+            some, self.query_time[:n_q], self.nbrs, self.failed, False, probe=min(16, max(1, trees[-1].n_groups // 2)))
+        return opened / trees[-1].n_leaves
+
+    def _choose_search(self, library, x0, n_q):
+        """
+        Which sources of this batch to scan and which to look up in trees, as
+        (scanned, searched, trees, the order of the first n_q queries).
+        """
+        n_x = len(library)
+        every = torch.arange(n_x, dtype=torch.int32, device=self.device)
+        scan = every, every[:0], None, None  # every source
+        if self.search == "scan":
+            return scan
+        if self.search == "auto":
+            scan_time, grow_time = self._search_costs(n_x)
+            if n_x > 2 * _PROBED and grow_time > 4:  # try a few sources first
+                some = every[::-(-n_x // _PROBED)].long()
+                trees = self._grow(library[some])
+                if trees is None:
+                    return scan
+                share = self._leaves_read(trees, x0 + some, self._order(trees, x0 + some, 0, n_q))
+                del trees
+                if float((1 - share / _WORTH).clamp_min(0).mean()) * scan_time < grow_time:
+                    return scan
+        trees = self._grow(library)
+        if trees is None:
+            return scan
+        sources = slice(x0, x0 + n_x)
+        order = self._order(trees, sources, 0, n_q)
+        if self.search == "auto":
+            pays = self._leaves_read(trees, sources, order) < _WORTH
+            if not pays.any():
+                return scan
+            return every[~pays], every[pays], trees, order
+        return every[:0], every, trees, order
+
     def _score_sources(self, x0):
         """Score the next sources, as many as fit, and return where to go on."""
         n_x, q_step, y_step = self._plan(self.n_x - x0)
+        if self.search == "auto" and not self._trees_may_pay(n_x):
+            self.search, self.tree_bytes = "scan", 0
+            n_x, q_step, y_step = self._plan(self.n_x - x0)
         x1 = x0 + n_x
         rows = self.n_sizes * n_x  # every library size of every source
         blocks = self._target_blocks(y_step)
@@ -182,7 +300,9 @@ class _Scorer(BatchedScorer):
         nbrs = self.nbrs[x0:x1].repeat(self.n_sizes)
         lib = self.X_lib.new_full((n_x, 4 * self.n_fours, self.width), float("nan"))
         lib = self._padded(self.X_lib[x0:x1], lib, 1)
-        lib = lib.view(n_x, self.n_fours, 4, self.width).mT.contiguous()
+        scanned, searched, trees, order = self._choose_search(lib, x0, min(self.n_q, q_step))
+        lib = lib if len(scanned) == n_x else lib[scanned.long()]
+        lib = lib.view(len(scanned), self.n_fours, 4, self.width).mT.contiguous()
         max_blocks = max(1, min(_PREDICT_BLOCKS, self.allowance // (64 * max(1, self.n_sums) * _COLUMNS)))
         # For "dcorr" a part of the queries waits for the others: that is for one block of targets at a time.
         waits = self.keeps_all and not self.predicting
@@ -193,14 +313,19 @@ class _Scorer(BatchedScorer):
             for q0 in range(0, self.n_q, q_step):
                 q1 = min(self.n_q, q0 + q_step)
                 n_q = q1 - q0
+                queries, query_time = self.X_query[x0:x1, q0:q1].contiguous(), self.query_time[q0:q1]
+                if trees and not all_queries:
+                    order = self._order(trees, slice(x0, x1), q0, q1)
                 table = self._new((rows, n_q, self.k_even, 2))
-                program.launch(
-                    "search", (-(-n_q // self.queries_per_block), n_x), _SEARCH_BLOCK,
-                    lib, self.X_query[x0:x1, q0:q1].contiguous(), self.lib_time, self.query_time[q0:q1],
-                    nbrs, self.ends, table, self.failed,
-                    self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion, int(shared_lanes > 0),
-                    shared=8 * self.per_thread * _SEARCH_BLOCK * waiting,
-                )
+                if trees:
+                    self._launch_trees(trees, searched, queries, order, query_time, nbrs, table, shared_lanes > 0)
+                if len(scanned):
+                    program.launch(
+                        "search", (-(-n_q // self.queries_per_block), len(scanned)), _SEARCH_BLOCK,
+                        lib, scanned, queries, self.lib_time, query_time, nbrs, self.ends, table, self.failed,
+                        self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion, int(shared_lanes > 0),
+                        shared=8 * self.per_thread * _SEARCH_BLOCK * waiting,
+                    )
                 for block in blocks:
                     y_lib, y_query, columns, stride = self._columns(block, q0, q1, keep)
                     # More blocks than sources and targets give: split the queries.

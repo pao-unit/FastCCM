@@ -296,12 +296,15 @@ class PairwiseCCM:
             and the free GPU memory. "auto" uses a kernel where it applies and is
             faster, and PyTorch otherwise; "fused" raises if it cannot run.
         neighbor_search : {"auto", "tree", "scan"}, optional
-            How the CPU kernel for simplex finds neighbors. All give the same
+            How the kernels for simplex find neighbors. All give the same
             result. "scan" compares every query with the whole library, and "tree"
             skips most of it with a k-d tree, which is much faster for long series
-            unless their embeddings are wide and noisy. "auto" uses a tree from 512
-            library points and 64 queries on, for as long as it rules out enough of
-            them. Everything else compares all points: there, "tree" raises.
+            unless their embeddings are wide and noisy. "auto" uses trees where they
+            are likely faster: on the CPU from 512 library points and 64 queries on,
+            on CUDA for large enough jobs, and in both cases only if a tree rules out
+            enough of the library. On CUDA, a library whose tree does not fit the
+            memory is scanned. Everything else compares all points: there, "tree"
+            raises.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -515,7 +518,7 @@ class PairwiseCCM:
             "auto" uses a kernel where it applies and is faster, and PyTorch
             otherwise; "fused" raises if it cannot run.
         neighbor_search : {"auto", "tree", "scan"}, optional
-            How the CPU kernel for simplex finds neighbors, as in `score_matrix`.
+            How the kernels for simplex find neighbors, as in `score_matrix`.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -1271,8 +1274,8 @@ class PairwiseCCM:
             if fused_out is None and use_fused:
                 fused_out = self.__cuda_scores(
                     cuda_simplex, X_lib, X_sample, Y_lib_s, Y_smp_s, lib_indices, smpl_indices,
-                    nbrs_num, fused_sizes, exclusion_window, metric,
-                    required=kwargs.get("backend", "auto") == "fused",
+                    nbrs_num, fused_sizes, exclusion_window, metric, neighbor_search,
+                    required=kwargs.get("backend", "auto") == "fused" or neighbor_search == "tree",
                 )
                 if library_sizes is not None:
                     return fused_out
@@ -2127,10 +2130,11 @@ class PairwiseCCM:
                 f"with the compiled extensions, and {limits}."
             )
         if neighbor_search == "tree":
-            if cuda or method != "simplex" or not applies:
+            if method != "simplex" or not applies:
                 raise ValueError(
-                    "neighbor_search='tree' needs the compiled CPU kernel for simplex: method='simplex', device='cpu', "
-                    "float32 dtypes, a backend other than 'torch', and libraries of at least nbrs_num points."
+                    "neighbor_search='tree' needs a compiled kernel for simplex: method='simplex', float32 dtypes, "
+                    "a backend other than 'torch', and libraries of at least nbrs_num points "
+                    f"(on CUDA at most {cuda_simplex.MAX_NEIGHBORS} neighbors)."
                 )
             return True
         if (backend == "auto" and applies and method == "simplex" and metric != "dcorr"

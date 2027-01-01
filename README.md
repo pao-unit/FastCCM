@@ -15,8 +15,8 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 ## Performance
 
 Average runtime over three runs. All inputs are random noise in `float32`. Simplex
-on the CPU is faster for long series with more structure, see `neighbor_search`
-under [Compiled kernels](#compiled-kernels).
+is faster for long series with more structure, see `neighbor_search` under
+[Compiled kernels](#compiled-kernels).
 
 ### Apple M2 16GB CPU, 8 threads
 
@@ -109,13 +109,15 @@ large matrices and long series.
   the work to fit `memory_budget_gb` (1 by default) and the free GPU memory. With
   thousands of series, a larger budget such as 8 is faster.
 
-For simplex on the CPU, `neighbor_search` chooses how neighbors are found. The
-result is the same either way.
+For simplex, `neighbor_search` chooses how neighbors are found, on the CPU and on
+CUDA. The result is the same either way.
 
-- `"auto"` (default) searches a k-d tree from 512 library points on. It goes back
-  to comparing all points where the tree rules out too few of them, as for wide
-  embeddings of noise.
-- `"tree"` always uses the tree.
+- `"auto"` (default) searches a k-d tree where that is likely faster: on the CPU
+  from 512 library points on, and on CUDA for long series, from about 8,000 points
+  with 100 sources or 30,000 with one. It goes back to comparing all points where
+  the tree rules out too few of them, as for wide embeddings of noise.
+- `"tree"` always uses the tree. On CUDA, a library whose tree does not fit the
+  memory is still compared in full.
 - `"scan"` always compares every query with the whole library, so its time does
   not depend on the data.
 

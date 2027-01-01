@@ -96,12 +96,14 @@ class BatchedScorer:
             self.allowance -= 4 * math.prod(shape)
         else:
             self.out = torch.empty(shape)
-        # What a source and a target column take until they are scored.
-        self.kept_bytes = 8 * self.row + 48 * -(-self.n_q // 256) + 64 if self.keeps_all else 16 * self.n_sums + 8
+        # What a source and a target column take until they are scored. Adding up squares in
+        # float64 takes a copy of the predictions and one in float64.
+        self.kept_bytes = 16 * self.row + 48 * -(-self.n_q // 256) + 64 if self.keeps_all else 16 * self.n_sums + 8
         self._sum_targets()
 
     def run(self):
         """The result, or None if some query had no usable neighbor. A large one is on the CPU."""
+        self.before = torch.cuda.memory_allocated(self.device)
         done = 0
         while done < self.n_x:
             try:
@@ -116,6 +118,10 @@ class BatchedScorer:
             self.logger.info("GPU memory ran out at source %d; going on with batches of %s",
                              done, format_bytes(self.allowance))
         return None if self.failed.item() else self.out
+
+    def _room(self):
+        """What is left of the allowance, in bytes."""
+        return self.allowance - (torch.cuda.memory_allocated(self.device) - self.before)
 
     def _new(self, shape, dtype=torch.float32):
         return torch.empty(shape, dtype=dtype, device=self.device)

@@ -1,5 +1,6 @@
 // Simplex cross mapping scored by a metric:
-//   search  : a thread scans the library for its queries and keeps the k nearest points in registers.
+//   search  : a thread scans the library for its queries and keeps the k nearest points in registers. See tree.cu for
+//             another way to find them.
 //   predict : a thread predicts four target columns for one source and adds the predictions to running sums.
 //   predict_shared : the same for many sources, with a few columns of the library in shared memory.
 // Distances are never stored, and predictions only for a metric that needs all of them at once: see keep.cu, which comes
@@ -36,7 +37,8 @@ struct Best {
 // One thread carries QT queries, so that each library value it loads serves QT distances. With SPLIT > 1 the block's
 // threads also share out the library and merge what they found; that is for calls with too few queries to fill the GPU.
 extern "C" __global__ void search(
-    const float4* __restrict__ lib,       // [n_x][n4][E], four library points per element, padded with NaN
+    const float4* __restrict__ lib,       // [sources][n4][E], four library points per element, padded with NaN
+    const int* __restrict__ sources,      // the ones to scan, out of n_x
     const float* __restrict__ query,      // [n_x][n_q][E]
     const int* __restrict__ lib_time, const int* __restrict__ query_time,
     const int* __restrict__ nbrs,         // [n_x]
@@ -45,7 +47,7 @@ extern "C" __global__ void search(
     int* __restrict__ bad, int n4, int n_sizes, int n_x, int n_q, int k_out, int exclusion, int by_query)   // exclusion < 0: none
 {
     const int lanes = blockDim.x / SPLIT, lane = threadIdx.x % lanes, seg = threadIdx.x / lanes;
-    const int x = blockIdx.y, q0 = (blockIdx.x * lanes + lane) * QT;
+    const int x = sources[blockIdx.y], q0 = (blockIdx.x * lanes + lane) * QT;
     if (q0 >= n_q) return;
     float at[QT][E]; int now[QT], held[QT]; Best best[QT];
     // Candidates wait in shared memory until some thread of the warp has no room, so that all of them insert together.
@@ -62,7 +64,7 @@ extern "C" __global__ void search(
     }
     const int k = nbrs[x];
     int j = (int)((long long)n4 * seg / SPLIT);
-    const float4* p = lib + ((size_t)x * n4 + j) * E;
+    const float4* p = lib + ((size_t)blockIdx.y * n4 + j) * E;
     for (int z = 0; z < n_sizes; z++) {   // sizes are nested prefixes: one scan, read off at each. SPLIT > 1 takes one size
     const int j1 = SPLIT > 1 ? (int)((long long)n4 * (seg + 1) / SPLIT) : ends[z];
     for (; j < j1; j++, p += E) {
