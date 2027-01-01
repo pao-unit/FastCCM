@@ -10,7 +10,7 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
-- Compiled CPU and CUDA kernels for float32 simplex and S-Map correlation scores, with PyTorch as the fallback.
+- Compiled CPU and CUDA kernels for float32 simplex and S-Map scores, with PyTorch as the fallback.
 
 ## Performance
 
@@ -91,10 +91,11 @@ pip install fastccm
 
 ### Compiled kernels
 
-`score_matrix` computes float32 simplex and S-Map correlations in compiled
-kernels on the CPU and on CUDA devices. All other calls use PyTorch, as does
-every call when the kernel is not available. Pass `backend="torch"` or
-`backend="fused"` to choose explicitly.
+`score_matrix` computes float32 simplex and S-Map scores in compiled kernels on
+the CPU and on CUDA devices, for every metric. All other calls use PyTorch, as
+does every call when the kernel is not available. Pass `backend="torch"` or
+`backend="fused"` to choose explicitly. For `metric="dcorr"` the kernels store
+no tables of distances, so it also works for large matrices and long series.
 
 - **CPU:** installing from source compiles the kernels when a C compiler is
   available. Without one, the install still succeeds. The S-Map kernel needs GCC

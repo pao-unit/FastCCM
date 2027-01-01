@@ -1,5 +1,5 @@
 /*
- * S-Map cross mapping scored by correlation, a block of queries at a time.
+ * S-Map cross mapping scored by a metric, a block of queries at a time.
  *
  * A query q fits y ~ b0 + b.x over the library with weights u, and predicts
  * b0 + b.q. That prediction is linear in the targets:
@@ -14,18 +14,11 @@
  * No threading here. `run` handles a block of sources and queries without the
  * GIL, and utils/fused_smap.py hands disjoint blocks to a thread pool.
  */
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
-#include <float.h>
-#include <math.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include "_kernel.h"
 
 #if !defined(__GNUC__) && !defined(__clang__)
 #error "needs GCC's vector extensions; without this kernel S-Map runs in PyTorch"
 #endif
-#define INLINE static inline __attribute__((always_inline))
 #pragma GCC diagnostic ignored "-Wpsabi" /* vectors are only passed between inlined functions */
 
 #define WIDE 16            /* floats per vector; the compiler splits them to fit the CPU */
@@ -57,7 +50,9 @@ typedef struct {
     const float *y_mean;     /* [n_y] */
     const long long *dims;
     const int32_t *lib_time, *query_time;
-    double *sum_a, *sum_aa, *sum_ab; /* [n_x][n_y] */
+    int keep;
+    double *sums;            /* [sums_kept][n_x][n_y] */
+    float *preds;            /* [n_x][n_query][n_y], less y_mean, instead of sums if keep is PREDICTIONS */
 } Job;
 
 INLINE vec load(const float *p) { return *(const loose *)p; }
@@ -351,15 +346,20 @@ INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0
 #endif
             for (y = 0; y < n_y; y += 256) {
                 const Py_ssize_t n = n_y - y < 256 ? n_y - y : 256;
-                float s[3][256] = {{0}};
-                double *to[3];
+                float s[MAX_SUMS * 256] = {0};
                 for (q = 0; q < m; q++) {
-                    const float *restrict p = pred + q * y_panels * WIDE + y;
-                    const float *restrict truth = job->y_query + (b0 + q) * n_y + y;
-                    for (i = 0; i < n; i++) { const float v = p[i] - job->y_mean[y + i]; s[0][i] += v; s[1][i] += v * v; s[2][i] += v * truth[i]; }
+                    float *restrict p = pred + q * y_panels * WIDE + y;
+                    for (i = 0; i < n; i++) p[i] -= job->y_mean[y + i];
+                    if (job->keep == PREDICTIONS)
+                        memcpy(job->preds + (x * job->n_query + b0 + q) * n_y + y, p, (size_t)n * 4);
+                    else
+                        add_scores(job->keep, p, job->y_query + (b0 + q) * n_y + y, n, s, 256);
                 }
-                to[0] = job->sum_a + x * n_y + y; to[1] = job->sum_aa + x * n_y + y; to[2] = job->sum_ab + x * n_y + y;
-                for (l = 0; l < 3; l++) for (i = 0; i < n; i++) to[l][i] += s[l][i];
+                if (job->keep == PREDICTIONS) continue;
+                for (l = 0; l < sums_kept(job->keep); l++) {
+                    double *to = job->sums + (l * job->n_x + x) * n_y + y;
+                    for (i = 0; i < n; i++) to[i] += s[l * 256 + i];
+                }
             }
         }
     }
@@ -384,17 +384,17 @@ static int dispatch(ARGS) { return run_block(j, a, b, c, d, 6, 1); }
 #endif
 
 static PyObject *py_run(PyObject *self, PyObject *args) {
-    /* x_lib x_query y_lib y_query y_mean | dims lib_time query_time | sum_a sum_aa sum_ab */
-    Py_buffer v[11];
+    /* x_lib x_query y_lib y_query y_mean | dims lib_time query_time | sums or predictions */
+    Py_buffer v[9];
     Job job;
-    Py_ssize_t x0, x1, q0, q1, i, want[11];
+    Py_ssize_t x0, x1, q0, q1, i, want[9];
     int status = 0, ok = 1;
     (void)self;
     memset(&job, 0, sizeof job);
-    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*w*w*w*(nnnnnn)(dd)(nnnn)",
-                          &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10],
+    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*w*(nnnnnn)(dd)(nnnn)i",
+                          &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8],
                           &job.n_x, &job.e_max, &job.n_lib, &job.n_query, &job.n_y, &job.exclusion,
-                          &job.theta, &job.ridge, &x0, &x1, &q0, &q1))
+                          &job.theta, &job.ridge, &x0, &x1, &q0, &q1, &job.keep))
         return NULL;
     want[0] = job.n_x * job.e_max * job.n_lib * 4;
     want[1] = job.n_x * job.n_query * job.e_max * 4;
@@ -404,14 +404,15 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
     want[5] = job.n_x * 8;
     want[6] = (job.n_lib + WIDE - 1) / WIDE * WIDE * 4; /* whole vectors are read */
     want[7] = job.n_query * 4;
-    want[8] = want[9] = want[10] = job.n_x * job.n_y * 8;
-    for (i = 0; i < 11; i++) ok &= v[i].len == want[i];
+    want[8] = job.n_x * job.n_y * (job.keep == PREDICTIONS ? job.n_query * 4 : sums_kept(job.keep) * 8);
+    for (i = 0; i < 9; i++) ok &= v[i].len == want[i];
+    ok &= CORRELATION <= job.keep && job.keep <= PREDICTIONS;
     ok &= job.n_lib > 0 && -1 <= job.exclusion && job.exclusion <= INT32_MAX;
     ok &= 0 <= x0 && x0 <= x1 && x1 <= job.n_x && 0 <= q0 && q0 <= q1 && q1 <= job.n_query;
     if (ok) {
         job.x_lib = v[0].buf; job.x_query = v[1].buf; job.y_lib = v[2].buf; job.y_query = v[3].buf;
         job.y_mean = v[4].buf; job.dims = v[5].buf; job.lib_time = v[6].buf; job.query_time = v[7].buf;
-        job.sum_a = v[8].buf; job.sum_aa = v[9].buf; job.sum_ab = v[10].buf;
+        job.sums = v[8].buf; job.preds = v[8].buf;
         for (i = 0; i < job.n_x; i++) ok &= job.dims[i] >= 1 && job.dims[i] <= job.e_max;
     }
     if (ok && x0 < x1) {
@@ -419,14 +420,14 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
         status = dispatch(&job, x0, x1, q0, q1);
         Py_END_ALLOW_THREADS
     }
-    for (i = 0; i < 11; i++) PyBuffer_Release(&v[i]);
+    for (i = 0; i < 9; i++) PyBuffer_Release(&v[i]);
     if (!ok) { PyErr_SetString(PyExc_ValueError, "inconsistent kernel arguments"); return NULL; }
     if (status < 0) return PyErr_NoMemory();
     return PyBool_FromLong(status == 0);
 }
 
 static PyMethodDef methods[] = {
-    {"run", py_run, METH_VARARGS, "Add one block's correlation sums; False if a query has no usable library point."},
+    {"run", py_run, METH_VARARGS, "Add one block's sums, or store its predictions; False if a query has no usable library point."},
     {NULL, NULL, 0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_smap", NULL, -1, methods, NULL, NULL, NULL, NULL};
 PyMODINIT_FUNC PyInit__smap(void) {

@@ -1,8 +1,8 @@
-// Simplex cross mapping scored by correlation, in three kernels:
+// Simplex cross mapping scored by a metric, in two kernels:
 //   search  : a thread scans the library for its queries and keeps the k nearest points in registers.
 //   predict : a thread predicts one target column for one source and adds the predictions to running sums.
-//   finish  : correlations from the sums.
-// Neither distances nor predictions are stored, only the k neighbors of every query.
+// Distances are never stored, and predictions only for a metric that needs all of them at once: see keep.cu, which comes
+// in front of this file.
 //
 // Compiled by NVRTC without any headers, for one value each of
 //   E     : embedding width
@@ -139,18 +139,18 @@ extern "C" __global__ void predict(
     const int* __restrict__ nbrs,         // [n_x]
     const float* __restrict__ y_lib,      // [n_lib][stride]
     const float* __restrict__ y_query,    // [n_q][stride]
-    double* __restrict__ sums,            // [parts][5][n_x][n_y]
-    int n_x, int n_q, int n_y, int stride, int k_out, int part)         // part: queries per block
+    const float* __restrict__ mean,       // [n_y], of the targets over all queries
+    Kept* __restrict__ out, int n_x, int n_q, int n_y, int stride, int k_out,
+    int part, int row, int first)         // part: queries per block. Predictions of query q go to place first + q
 {
     const int x = blockIdx.x, y = blockIdx.y * blockDim.x + threadIdx.x, c = blockIdx.z;
     if (y >= n_y) return;
     const int q1 = min(n_q, (c + 1) * part);
     const float* col = y_lib + y;
     const int pairs = (nbrs[x] + 1) / 2;
-    double A = 0, B = 0, AA = 0, BB = 0, AB = 0;
+    Sums sums; sums.clear();
     for (int q = c * part; q < q1;) {
-        const int stop = min(q1, q + 256);        // float32 inside a run of 256 queries, float64 across runs
-        float a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+        const int stop = min(q1, q + 256);
         for (; q < stop; q++) {
             const float4* n = (const float4*)(nbr + ((size_t)x * n_q + q) * k_out);
             float v = 0;
@@ -159,28 +159,15 @@ extern "C" __global__ void predict(
 #pragma unroll
                 for (int i = 0; i < (K + 1) / 2; i++) PAIR(i)
             } else for (int i = 0; i < pairs; i++) PAIR(i)
-            const float t = y_query[(size_t)q * stride + y];
-            a += v; b += t; aa += v * v; bb += t * t; ab += v * t;
+#if KEEP == 3
+            out[((size_t)x * n_y + y) * row + first + q] = v;
+#else
+            sums.add(v, y_query[(size_t)q * stride + y], mean[y]);
+#endif
         }
-        A += a; B += b; AA += aa; BB += bb; AB += ab;
+        sums.flush();
     }
-    double* s = sums + (((size_t)c * 5) * n_x + x) * n_y + y;
-    const size_t next = (size_t)n_x * n_y;
-    s[0] = A; s[next] = B; s[2 * next] = AA; s[3 * next] = BB; s[4 * next] = AB;
-}
-
-extern "C" __global__ void finish(const double* __restrict__ sums, float* __restrict__ out,   // out [n_y][n_x]
-                                  int parts, int n_x, int n_y, int n_q)
-{
-    const size_t at = (size_t)blockIdx.x * blockDim.x + threadIdx.x, all = (size_t)n_x * n_y;
-    if (at >= all) return;
-    double s[5] = {0, 0, 0, 0, 0};
-    for (int c = 0; c < parts; c++)
-#pragma unroll
-        for (int i = 0; i < 5; i++) s[i] += sums[((size_t)c * 5 + i) * all + at];
-    const double va = s[2] - s[0] * s[0] / n_q, vb = s[3] - s[1] * s[1] / n_q, ab = s[4] - s[0] * s[1] / n_q;
-    double r = ab / sqrt(fmax(va, 0.0) * fmax(vb, 0.0) + 1e-12);
-    if (va <= 0 || vb <= 0) r = __longlong_as_double(0x7ff8000000000000LL);
-    else r = r > 1 ? 1 : r < -1 ? -1 : r;
-    out[(at % n_y) * n_x + at / n_y] = (float)r;
+#if KEEP < 3
+    sums.store(out + (((size_t)c * SUMS) * n_x + x) * n_y + y, (size_t)n_x * n_y);
+#endif
 }

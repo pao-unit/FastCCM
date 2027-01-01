@@ -1,10 +1,11 @@
 /*
- * Simplex cross mapping scored by correlation, one query at a time.
+ * Simplex cross mapping scored by a metric, one query at a time.
  *
  * For each source and query: squared distances to the library, the k nearest
  * columns, exponential weights, the weighted average of every target, and the
- * running sums the correlation needs. Nothing of size queries x library or
- * queries x targets is ever stored, so the work stays in cache.
+ * running sums the metric needs. Nothing of size queries x library or queries x
+ * targets is ever stored, so the work stays in cache. Only a metric that needs
+ * all predictions at once gets them, see `keep`.
  *
  * Several library sizes are scored in one scan when they are nested prefixes of
  * one library: the running k nearest are read off as the scan passes each size.
@@ -12,20 +13,7 @@
  * No threading here. `run` handles a block of sources and queries without the
  * GIL, and utils/fused_simplex.py hands disjoint blocks to a thread pool.
  */
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
-#include <float.h>
-#include <math.h>
-#include <stdlib.h>
-#include <string.h>
-
-#if defined(_MSC_VER)
-#define RESTRICT __restrict
-#define INLINE static __forceinline
-#else
-#define RESTRICT restrict
-#define INLINE static inline __attribute__((always_inline))
-#endif
+#include "_kernel.h"
 
 #define QUERY_BLOCK 256 /* queries summed in float32 before moving to float64 */
 #define DIST_BLOCK 1024 /* library columns per distance block (fits L1) */
@@ -39,7 +27,9 @@ typedef struct {
     const float *y_lib;    /* [n_lib][n_y] */
     const float *y_query;  /* [n_query][n_y] */
     const long long *dims, *nbrs, *sizes, *lib_time, *query_time;
-    double *sum_a, *sum_aa, *sum_ab; /* [n_sizes][n_x][n_y] */
+    int keep;
+    double *sums;          /* [sums_kept][n_sizes][n_x][n_y] */
+    float *preds;          /* [n_sizes][n_x][n_query][n_y], instead of sums if keep is PREDICTIONS */
 } Job;
 
 INLINE void distances(const float *RESTRICT lib, Py_ssize_t stride, const float *RESTRICT q,
@@ -87,13 +77,11 @@ INLINE void select_nearest(const float *RESTRICT d, Py_ssize_t m, Py_ssize_t bas
     }
 }
 
-/* Predict one block of targets and add it to the running sums. */
-INLINE void accumulate(const Job *job, const float *w, const Py_ssize_t *where, Py_ssize_t k,
-                       const float *RESTRICT truth, Py_ssize_t y0, Py_ssize_t m, float *RESTRICT acc) {
+/* Predict one block of targets. */
+INLINE void predict(const Job *job, const float *w, const Py_ssize_t *where, Py_ssize_t k,
+                    Py_ssize_t y0, Py_ssize_t m, float *RESTRICT pred) {
     const float *y = job->y_lib + y0;
     const Py_ssize_t n_y = job->n_y;
-    float *RESTRICT a = acc + y0, *RESTRICT aa = a + n_y, *RESTRICT ab = aa + n_y;
-    float pred[TARGET_BLOCK];
     Py_ssize_t i = 0, t;
     for (t = 0; t < m; t++) pred[t] = 0.0f;
     for (; i + 4 <= k; i += 4) {
@@ -112,22 +100,17 @@ INLINE void accumulate(const Job *job, const float *w, const Py_ssize_t *where, 
         const float w0 = w[i];
         for (t = 0; t < m; t++) pred[t] += w0 * r0[t];
     }
-    for (t = 0; t < m; t++) {
-        const float v = pred[t];
-        a[t] += v;
-        aa[t] += v * v;
-        ab[t] += v * truth[y0 + t];
-    }
 }
 
 /* Returns 0, 1 if some query has no usable neighbour, or -1 if out of memory. */
 INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0, Py_ssize_t q1) {
     const Py_ssize_t n_y = job->n_y, n_sizes = job->n_sizes, k_max = job->k_max;
-    const size_t acc_len = 3 * (size_t)n_sizes * (size_t)n_y;
+    const Py_ssize_t n_sums = sums_kept(job->keep);
+    const size_t acc_len = (size_t)(n_sums * n_sizes * n_y);
     float *acc = malloc(acc_len * sizeof(float));
     float *best = malloc((size_t)k_max * sizeof(float)), *w = malloc((size_t)k_max * sizeof(float));
     Py_ssize_t *where = malloc((size_t)k_max * sizeof(Py_ssize_t));
-    float d[DIST_BLOCK];
+    float d[DIST_BLOCK], pred[TARGET_BLOCK];
     int status = 0;
     Py_ssize_t x, b0, q, s, i, y, j0;
 
@@ -166,18 +149,23 @@ INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0
                         used++;
                     }
                     for (i = 0; i < used; i++) w[i] /= total;
-                    for (y = 0; y < n_y; y += TARGET_BLOCK)
-                        accumulate(job, w, where, used, truth, y,
-                                   n_y - y < TARGET_BLOCK ? n_y - y : TARGET_BLOCK, acc + 3 * s * n_y);
+                    for (y = 0; y < n_y; y += TARGET_BLOCK) {
+                        const Py_ssize_t m = n_y - y < TARGET_BLOCK ? n_y - y : TARGET_BLOCK;
+                        predict(job, w, where, used, y, m, pred);
+                        if (job->keep == PREDICTIONS)
+                            memcpy(job->preds + ((s * job->n_x + x) * job->n_query + q) * n_y + y, pred, (size_t)m * 4);
+                        else
+                            add_scores(job->keep, pred, truth + y, m, acc + n_sums * s * n_y + y, n_y);
+                    }
                 }
             }
-            for (s = 0; s < n_sizes; s++) {
-                const size_t at = ((size_t)s * job->n_x + x) * n_y;
-                const float *a = acc + 3 * s * n_y;
-                for (y = 0; y < n_y; y++) job->sum_a[at + y] += a[y];
-                for (y = 0; y < n_y; y++) job->sum_aa[at + y] += a[n_y + y];
-                for (y = 0; y < n_y; y++) job->sum_ab[at + y] += a[2 * n_y + y];
-            }
+            if (job->keep == PREDICTIONS) continue;
+            for (s = 0; s < n_sizes; s++)
+                for (i = 0; i < n_sums; i++) {
+                    double *to = job->sums + ((i * n_sizes + s) * job->n_x + x) * n_y;
+                    const float *from = acc + (n_sums * s + i) * n_y;
+                    for (y = 0; y < n_y; y++) to[y] += from[y];
+                }
         }
     }
 done:
@@ -202,17 +190,17 @@ static int dispatch(const Job *j, Py_ssize_t a, Py_ssize_t b, Py_ssize_t c, Py_s
 #endif
 
 static PyObject *py_run(PyObject *self, PyObject *args) {
-    /* x_lib x_query y_lib y_query | dims nbrs sizes lib_time query_time | sum_a sum_aa sum_ab */
-    Py_buffer v[12];
+    /* x_lib x_query y_lib y_query | dims nbrs sizes lib_time query_time | sums or predictions */
+    Py_buffer v[10];
     Job job;
-    Py_ssize_t x0, x1, q0, q1, i, want[12];
+    Py_ssize_t x0, x1, q0, q1, i, want[10];
     int status = 0, ok = 1;
     (void)self;
     memset(&job, 0, sizeof job);
-    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*y*w*w*w*(nnnnnnn)(nnnn)",
-                          &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11],
+    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*y*w*(nnnnnnn)(nnnn)i",
+                          &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9],
                           &job.n_x, &job.e_max, &job.n_lib, &job.n_query, &job.n_y, &job.n_sizes, &job.exclusion,
-                          &x0, &x1, &q0, &q1))
+                          &x0, &x1, &q0, &q1, &job.keep))
         return NULL;
     want[0] = job.n_x * job.e_max * job.n_lib * 4;
     want[1] = job.n_x * job.n_query * job.e_max * 4;
@@ -222,14 +210,15 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
     want[6] = job.n_sizes * 8;
     want[7] = job.n_lib * 8;
     want[8] = job.n_query * 8;
-    want[9] = want[10] = want[11] = job.n_sizes * job.n_x * job.n_y * 8;
-    for (i = 0; i < 12; i++) ok &= v[i].len == want[i];
+    want[9] = job.n_sizes * job.n_x * job.n_y * (job.keep == PREDICTIONS ? job.n_query * 4 : sums_kept(job.keep) * 8);
+    for (i = 0; i < 10; i++) ok &= v[i].len == want[i];
+    ok &= CORRELATION <= job.keep && job.keep <= PREDICTIONS;
     ok &= job.n_sizes > 0 && 0 <= x0 && x0 <= x1 && x1 <= job.n_x && 0 <= q0 && q0 <= q1 && q1 <= job.n_query;
     if (ok) {
         job.x_lib = v[0].buf; job.x_query = v[1].buf; job.y_lib = v[2].buf; job.y_query = v[3].buf;
         job.dims = v[4].buf; job.nbrs = v[5].buf; job.sizes = v[6].buf;
         job.lib_time = v[7].buf; job.query_time = v[8].buf;
-        job.sum_a = v[9].buf; job.sum_aa = v[10].buf; job.sum_ab = v[11].buf;
+        job.sums = v[9].buf; job.preds = v[9].buf;
         for (i = 0; i < job.n_x; i++) {
             ok &= job.dims[i] >= 1 && job.dims[i] <= job.e_max && job.nbrs[i] >= 1 && job.nbrs[i] <= job.n_lib;
             if (job.nbrs[i] > job.k_max) job.k_max = (Py_ssize_t)job.nbrs[i];
@@ -242,14 +231,14 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
         status = dispatch(&job, x0, x1, q0, q1);
         Py_END_ALLOW_THREADS
     }
-    for (i = 0; i < 12; i++) PyBuffer_Release(&v[i]);
+    for (i = 0; i < 10; i++) PyBuffer_Release(&v[i]);
     if (!ok) { PyErr_SetString(PyExc_ValueError, "inconsistent kernel arguments"); return NULL; }
     if (status < 0) return PyErr_NoMemory();
     return PyBool_FromLong(status == 0);
 }
 
 static PyMethodDef methods[] = {
-    {"run", py_run, METH_VARARGS, "Add one block's correlation sums; False if a query has no usable neighbour."},
+    {"run", py_run, METH_VARARGS, "Add one block's sums, or store its predictions; False if a query has no usable neighbour."},
     {NULL, NULL, 0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_fused", NULL, -1, methods, NULL, NULL, NULL, NULL};
 PyMODINIT_FUNC PyInit__fused(void) { return PyModule_Create(&module); }

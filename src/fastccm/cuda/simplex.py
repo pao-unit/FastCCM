@@ -1,5 +1,5 @@
 """
-Simplex correlation scores through the kernels in `simplex.cu`.
+Simplex scores through the kernels in `simplex.cu`.
 
 The PyTorch path writes every distance to memory, selects neighbors from that
 table and gathers their targets. Here a thread keeps its nearest points in
@@ -23,11 +23,12 @@ _PREDICT_BLOCKS = 4096  # blocks aimed for in one `predict` launch
 _COLLECTED = 8  # candidates a thread collects before it sorts them in
 
 
-def corr_scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-                nbrs_num, library_sizes, exclusion_window, budget_bytes, logger):
+def scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
+           nbrs_num, library_sizes, exclusion_window, metric, budget_bytes, logger):
     """
-    Correlation scores with shape (n_sizes, E_y, n_Y, n_X), or None if some
-    query has no usable neighbor. Large results are returned on the CPU.
+    Scores with shape (n_sizes, E_y, n_Y, n_X), or None if some query has no
+    usable neighbor. "neg_nrmse" has one score for all of E_y. Large results are
+    returned on the CPU.
 
     Inputs are centred float32 tensors on the GPU, shaped (series, time, width).
     Each entry of `library_sizes` scores the library made of that many leading
@@ -37,7 +38,7 @@ def corr_scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
     sizes = [int(library_sizes[i]) for i in order]
     with torch.cuda.device(X_lib.device):
         out = _Scorer(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-                      nbrs_num, sizes, exclusion_window, budget_bytes, logger).run()
+                      nbrs_num, sizes, exclusion_window, metric, budget_bytes, logger).run()
     if out is None or np.array_equal(order, np.arange(len(order))):
         return out
     return out[torch.as_tensor(np.argsort(order), device=out.device)]
@@ -45,9 +46,8 @@ def corr_scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
 
 class _Scorer(BatchedScorer):
     def __init__(self, X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
-                 nbrs_num, sizes, exclusion_window, budget_bytes, logger):
-        super().__init__(X_lib, X_query, Y_lib, Y_query, budget_bytes, (len(sizes),), logger)
-        self.n_sizes = len(sizes)
+                 nbrs_num, sizes, exclusion_window, metric, budget_bytes, logger):
+        super().__init__(X_lib, X_query, Y_lib, Y_query, budget_bytes, len(sizes), metric, logger)
         self.nbrs = nbrs_num.int()
         self.k = int(nbrs_num.max())
         self.k_even = self.k + self.k % 2  # `predict` reads neighbors in pairs
@@ -84,11 +84,11 @@ class _Scorer(BatchedScorer):
         lib_rows, room = 4 * self.n_fours, self.allowance
 
         def column_bytes(columns, queries):  # twice, as they are copied while being laid out
-            return 8 * -(-columns // 32) * 32 * (lib_rows + queries)
+            return 8 * -(-columns // 32) * 32 * (lib_rows + queries + self.keeps_all * self.n_q)
 
         table_row = 8 * self.n_sizes * self.k_even  # neighbors of one query
         library = 8 * lib_rows * self.width  # of one source, twice as well
-        pair = 48 * self.n_sizes  # five float64 sums and two copies of the score
+        pair = self.kept_bytes * self.n_sizes
 
         columns = max(_PREDICT_BLOCK, int(room / 3 / column_bytes(32, self.n_q)) * 32)
         columns = min(self.n_y, _PREDICT_BLOCK * MAX_GRID, columns)
@@ -100,7 +100,7 @@ class _Scorer(BatchedScorer):
         # Not even one source fits: take its queries in parts, adding up the sums.
         step = self.queries_per_block
         columns = min(self.n_y, max(_PREDICT_BLOCK, int(room / 3 / (pair + 8 * (lib_rows + step)))))
-        rest = room - library - pair * columns - 40 * self.n_sizes * self.n_y - column_bytes(columns, 0)
+        rest = room - library - pair * columns - 8 * self.n_sums * self.n_sizes * self.n_y - column_bytes(columns, 0)
         queries = int(rest // (table_row + 4 * self.width + 8 * columns)) // step * step
         return 1, min(self.n_q, max(step, queries)), columns
 
@@ -108,17 +108,12 @@ class _Scorer(BatchedScorer):
         """One block of targets as (library, queries, columns, stride), with time along the first axis."""
         if keep and block in self.columns_kept:
             return self.columns_kept[block]
-        e0, e1, y0, y1 = block
-        columns = (e1 - e0) * (y1 - y0)
+        columns = (block[1] - block[0]) * self.e_y
         stride = -(-columns // 32) * 32
-
-        def by_time(Y):
-            return Y[y0:y1, :, e0:e1].permute(1, 2, 0).reshape(-1, columns)
-
         library = self._new((4 * self.n_fours, stride)).zero_()
-        self._padded(by_time(self.Y_lib), library[:, :columns], 0)
+        self._padded(self._by_time(self.Y_lib, block), library[:, :columns], 0)
         queries = self._new((q1 - q0, stride))
-        queries[:, :columns] = by_time(self.Y_query[:, q0:q1])
+        queries[:, :columns] = self._by_time(self.Y_query[:, q0:q1], block)
         result = library, queries, columns, stride
         if keep:
             self.columns_kept[block] = result
@@ -137,48 +132,52 @@ class _Scorer(BatchedScorer):
         self.logger.debug("Fused batch: sources [%d:%d) of %d, %d queries and %d target columns at once",
                           x0, x1, self.n_x, q_step, y_step)
 
-        program = load_program("simplex.cu", E=self.width, K=self.k, QT=self.per_thread, SPLIT=self.split, CAP=_COLLECTED)
+        program = load_program("keep.cu", "simplex.cu", KEEP=self.keep, E=self.width, K=self.k,
+                               QT=self.per_thread, SPLIT=self.split, CAP=_COLLECTED)
         waiting = max(_COLLECTED, self.k if self.split > 1 else 0)
         nbrs = self.nbrs[x0:x1].repeat(self.n_sizes)
         lib = self.X_lib.new_full((n_x, 4 * self.n_fours, self.width), float("nan"))
         lib = self._padded(self.X_lib[x0:x1], lib, 1)
         lib = lib.view(n_x, self.n_fours, 4, self.width).mT.contiguous()
-        max_blocks = max(1, min(_PREDICT_BLOCKS, self.allowance // (8 * 40 * _PREDICT_BLOCK)))
-        totals = {}
-        for q0 in range(0, self.n_q, q_step):
-            q1 = min(self.n_q, q0 + q_step)
-            n_q = q1 - q0
-            table = self._new((rows, n_q, self.k_even, 2))
-            program.launch(
-                "search", (-(-n_q // self.queries_per_block), n_x), _SEARCH_BLOCK,
-                lib, self.X_query[x0:x1, q0:q1].contiguous(), self.lib_time, self.query_time[q0:q1],
-                nbrs, self.ends, table, self.failed,
-                self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion,
-                shared=8 * self.per_thread * _SEARCH_BLOCK * waiting,
-            )
-            for block in blocks:
-                y_lib, y_query, columns, stride = self._columns(block, q0, q1, keep)
-                # More blocks than sources and targets give: split the queries.
-                tiles = -(-columns // _PREDICT_BLOCK)
-                parts = max(1, min(-(-n_q // 32), max_blocks // (rows * tiles)))
-                part = -(-n_q // parts)
-                parts = -(-n_q // part)
-                sums = self._new((parts, 5, rows, columns), torch.float64)
-                program.launch("predict", (rows, tiles, parts), _PREDICT_BLOCK,
-                               table, nbrs, y_lib, y_query, sums, rows, n_q, columns, stride, self.k_even, part)
-                del y_lib, y_query
-                if not all_queries:
-                    sums, parts = sums.sum(0, keepdim=True), 1
-                    if q0:
-                        sums += totals.pop(block)
-                    if q1 < self.n_q:
-                        totals[block] = sums
-                        continue
-                scores = self._new((columns, rows))
-                program.launch("finish", (-(-rows * columns // 256),), 256,
-                               sums, scores, parts, rows, columns, self.n_q)
-                del sums
-                e0, e1, y0, y1 = block
-                scores = scores.view(e1 - e0, y1 - y0, self.n_sizes, n_x)
-                self.out[:, e0:e1, y0:y1, x0:x1] = scores.permute(2, 0, 1, 3)
+        max_blocks = max(1, min(_PREDICT_BLOCKS, self.allowance // (64 * max(1, self.n_sums) * _PREDICT_BLOCK)))
+        # Predictions of a query part wait for the other parts: that is for one block of targets at a time.
+        rounds = [[block] for block in blocks] if self.keeps_all and not all_queries else [blocks]
+        for blocks in rounds:
+            kept = {}
+            for q0 in range(0, self.n_q, q_step):
+                q1 = min(self.n_q, q0 + q_step)
+                n_q = q1 - q0
+                table = self._new((rows, n_q, self.k_even, 2))
+                program.launch(
+                    "search", (-(-n_q // self.queries_per_block), n_x), _SEARCH_BLOCK,
+                    lib, self.X_query[x0:x1, q0:q1].contiguous(), self.lib_time, self.query_time[q0:q1],
+                    nbrs, self.ends, table, self.failed,
+                    self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion,
+                    shared=8 * self.per_thread * _SEARCH_BLOCK * waiting,
+                )
+                for block in blocks:
+                    y_lib, y_query, columns, stride = self._columns(block, q0, q1, keep)
+                    # More blocks than sources and targets give: split the queries.
+                    tiles = -(-columns // _PREDICT_BLOCK)
+                    parts = max(1, min(-(-n_q // 32), max_blocks // (rows * tiles)))
+                    part = -(-n_q // parts)
+                    parts = -(-n_q // part)
+                    if not self.keeps_all:
+                        out = self._new((parts, self.n_sums, rows, columns), torch.float64)
+                    elif q0:
+                        out = kept[block]
+                    else:
+                        out = self._new((rows, columns, self.row))
+                    program.launch("predict", (rows, tiles, parts), _PREDICT_BLOCK,
+                                   table, nbrs, y_lib, y_query, self.mean[slice(*block)], out,
+                                   rows, n_q, columns, stride, self.k_even, part, self.row, q0)
+                    del y_lib, y_query
+                    if not (self.keeps_all or all_queries):
+                        out = out.sum(0, keepdim=True)
+                        if q0:
+                            out += kept[block]
+                    kept[block] = out
+                    del out
+                    if q1 == self.n_q:
+                        self._store(program, kept.pop(block), block, x0, x1)
         return x1

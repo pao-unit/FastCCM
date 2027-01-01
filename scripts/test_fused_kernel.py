@@ -16,7 +16,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from fastccm import Functions, PairwiseCCM  # noqa: E402
-from fastccm.utils import fused_simplex  # noqa: E402
+from fastccm.utils import fused_scores, fused_simplex  # noqa: E402
 
 DIMS = [1, 2, 3, 5, 7, 10]
 
@@ -95,9 +95,9 @@ def test_target_widths_and_input_types():
 
 
 def test_thread_count_does_not_matter():
-    before, work = torch.get_num_threads(), fused_simplex._WORK_PER_THREAD
+    before, work = torch.get_num_threads(), fused_scores._WORK_PER_THREAD
     try:
-        fused_simplex._WORK_PER_THREAD = 1  # these inputs are too small to be split otherwise
+        fused_scores._WORK_PER_THREAD = 1  # these inputs are too small to be split otherwise
         for dims, targets in (([5], 1), ([5, 3], 700), (DIMS * 8, 3)):
             X, Y = make(T=700, dims=dims, targets=targets, width=1)
             torch.set_num_threads(1)
@@ -106,19 +106,19 @@ def test_thread_count_does_not_matter():
                 torch.set_num_threads(threads)
                 close(score(X, Y), one, 1e-6)
     finally:
-        fused_simplex._WORK_PER_THREAD = work
+        fused_scores._WORK_PER_THREAD = work
         torch.set_num_threads(before)
 
 
 def test_small_calls_use_few_threads():
     """Threads follow the work, however many PyTorch may use."""
-    before, pool, started = torch.get_num_threads(), fused_simplex.ThreadPoolExecutor, []
+    before, pool, started = torch.get_num_threads(), fused_scores.ThreadPoolExecutor, []
 
     def counting(threads):
         started.append(threads)
         return pool(threads)
 
-    fused_simplex.ThreadPoolExecutor = counting
+    fused_scores.ThreadPoolExecutor = counting
     try:
         torch.set_num_threads(64)
         X, Y = make(dims=[3], targets=1, width=1)
@@ -128,7 +128,7 @@ def test_small_calls_use_few_threads():
         score(X, Y)
         assert 2 <= started[0] <= 40, started
     finally:
-        fused_simplex.ThreadPoolExecutor = pool
+        fused_scores.ThreadPoolExecutor = pool
         torch.set_num_threads(before)
 
 
@@ -174,9 +174,9 @@ def test_errors_and_fallback():
         raises(ValueError, lambda: score(X, Y, backend, batch_size=0))
     raises(ValueError, lambda: score(X, Y, "other"))
     raises(ValueError, lambda: score(X, Y, "fused", "float64"))
-    raises(ValueError, lambda: score(X, Y, "fused", metric="mse"))
     raises(RuntimeError, lambda: score(X, Y, "auto", library_size=5, exclusion_window=None))
-    close(score(X, Y, "auto", metric="mse"), score(X, Y, "torch", metric="mse"), 0)
+    for metric in ("mse", "rmse", "mae", "neg_nrmse", "dcorr"):
+        close(score(X, Y, "fused", metric=metric), score(X, Y, "torch", metric=metric), 1e-4)
     kernel, fused_simplex._fused = fused_simplex._fused, None
     try:
         close(score(X, Y, "auto"), score(X, Y, "torch"), 0)

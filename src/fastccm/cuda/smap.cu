@@ -1,11 +1,11 @@
-// S-Map cross mapping scored by correlation. A query q fits y ~ b0 + b.x over the library with weights u and predicts
+// S-Map cross mapping scored by a metric. A query q fits y ~ b0 + b.x over the library with weights u and predicts
 //     b0 + b.q = sum over l of h[l] y[l],   h[l] = u[l] (z0 + z.x[l]),   (X'UX) z = (1, q),
 // one small system per query however many targets there are. The kernels make u, z and h; smap.py multiplies matrices
 // for X'UX and for the predictions.
 //   weigh   : the threads of a block share out the library and write the weights of QT queries.
 //   solve   : a thread solves the system of one query.
 //   project : turns u into h in place.
-//   score   : running sums for the correlations.
+//   score   : adds the predictions to running sums, see keep.cu, which comes in front of this file.
 //
 // Compiled by NVRTC without any headers, for one value each of
 //   E  : embedding width
@@ -183,28 +183,23 @@ extern "C" __global__ void project(
     }
 }
 
+#if KEEP < 3
 extern "C" __global__ void score(
     const float* __restrict__ pred,       // [n_x][n_q][n_y]
-    const float* __restrict__ truth,      // [n_q][n_y], less the column means
-    const float* __restrict__ mean,       // [n_y]
-    double* __restrict__ sums,            // [parts][3][n_x][n_y]
+    const float* __restrict__ truth,      // [n_q][n_y]
+    const float* __restrict__ mean,       // [n_y], of the targets over all queries
+    Kept* __restrict__ out,
     int n_x, int n_q, int n_y, int part)  // part: queries per block
 {
     const int x = blockIdx.x, y = blockIdx.y * blockDim.x + threadIdx.x, c = blockIdx.z;
     if (y >= n_y) return;
     const int q1 = min(n_q, (c + 1) * part);
-    const float m = mean[y];
-    double A = 0, AA = 0, AB = 0;
+    Sums sums; sums.clear();
     for (int q = c * part; q < q1;) {
-        const int stop = min(q1, q + 256);    // float32 inside a run of 256 queries, float64 across runs
-        float a = 0, aa = 0, ab = 0;
-        for (; q < stop; q++) {
-            const float v = pred[((size_t)x * n_q + q) * n_y + y] - m;
-            a += v; aa += v * v; ab += v * truth[(size_t)q * n_y + y];
-        }
-        A += a; AA += aa; AB += ab;
+        const int stop = min(q1, q + 256);
+        for (; q < stop; q++) sums.add(pred[((size_t)x * n_q + q) * n_y + y], truth[(size_t)q * n_y + y], mean[y]);
+        sums.flush();
     }
-    double* s = sums + (((size_t)c * 3) * n_x + x) * n_y + y;
-    const size_t next = (size_t)n_x * n_y;
-    s[0] = A; s[next] = AA; s[2 * next] = AB;
+    sums.store(out + (((size_t)c * SUMS) * n_x + x) * n_y + y, (size_t)n_x * n_y);
 }
+#endif

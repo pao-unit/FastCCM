@@ -32,8 +32,8 @@ jobs:
           CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"
           CIBW_ARCHS_MACOS: "x86_64 arm64"
           # The extensions are optional at install time, so check that they were built.
-          CIBW_TEST_COMMAND: python -c "import fastccm._fused, fastccm._smap"
-          CIBW_TEST_COMMAND_WINDOWS: python -c "import fastccm._fused"
+          CIBW_TEST_COMMAND: python -c "import fastccm._fused, fastccm._dcorr, fastccm._smap"
+          CIBW_TEST_COMMAND_WINDOWS: python -c "import fastccm._fused, fastccm._dcorr"
           CIBW_TEST_SKIP: "*-macosx_x86_64"
 
       - uses: actions/upload-artifact@v4

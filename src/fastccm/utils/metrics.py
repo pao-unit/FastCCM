@@ -165,6 +165,18 @@ def get_streaming_metric_kind(metric_fn) -> Optional[str]:
     }.get(name)
 
 
+# What the compiled kernels keep of their predictions for each metric, as in
+# `_kernel.h` and `cuda/keep.cu`, and in how many sums.
+KERNEL_KEEPS = {
+    "corr": (0, 3),
+    "mse": (1, 1),
+    "rmse": (1, 1),
+    "neg_nrmse": (1, 1),
+    "mae": (2, 1),
+    "dcorr": (3, 0),  # every prediction
+}
+
+
 def stream_metric_state_init(kind: str, D, Y, X, *, device, dtype, shared_target: bool = False):
     shape_dyx = (D, Y, X)
     out_dtype = dtype
