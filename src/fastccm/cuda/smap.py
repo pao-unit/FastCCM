@@ -21,7 +21,8 @@ def scores(X_lib, X_query, Y_lib, Y_query, lib_time, query_time,
     """
     Scores with shape (1, E_y, n_Y, n_X), or None if some query has no usable
     library point. "neg_nrmse" has one score for all of E_y. Large results are
-    returned on the CPU.
+    returned on the CPU. If `Y_query` is None, these are the predictions instead,
+    with shape (1, n_query, E_y, n_Y, n_X).
 
     Inputs are float32 tensors on the GPU, shaped (series, time, width), and
     centred unless there is a ridge penalty.
@@ -36,6 +37,8 @@ class _Scorer(BatchedScorer):
                  theta, ridge, exclusion_window, metric, budget_bytes, logger):
         super().__init__(X_lib, X_query, Y_lib, Y_query, budget_bytes, 1, metric, logger)
         self.theta, self.ridge = -1.0 if theta is None else float(theta), float(ridge)
+        if self.predicting and not self.ridge > 0:  # a penalty also shrinks the intercept
+            self._centre_library()
         self.exclusion = -1 if exclusion_window is None else max(-1, min(math.floor(exclusion_window), 2**31 - 1))
         self.n_fours = -(-self.n_lib // 4)  # the kernels read four library points at a time
         self.lib_rows = 4 * self.n_fours
@@ -57,6 +60,10 @@ class _Scorer(BatchedScorer):
     def _plan(self, left):
         """How many of the `left` sources, of the queries and of the target columns to handle at once."""
         pairs, room = len(self.left), self.allowance
+        if self.predicting:
+            return self._plan_predictions(
+                left, 8 * self.lib_rows * (self.width + 1 + pairs),
+                4 * self.lib_rows + 12 * pairs + 20 * self.design, 8 * self.lib_rows, self.per_block)
 
         def column_bytes(columns):  # twice, as they are copied while being laid out
             return 8 * columns * (self.lib_rows + self.n_q + self.keeps_all * self.n_q)
@@ -76,7 +83,10 @@ class _Scorer(BatchedScorer):
         """One block of targets with time along the first axis: library and queries."""
         if keep and block in self.columns_kept:
             return self.columns_kept[block]
-        result = self._padded(self._by_time(self.Y_lib, block), 0), self._by_time(self.Y_query, block)
+        library = self._padded(self._by_time(self.Y_lib, block), 0)
+        if self.predicting:
+            library -= self.mean[slice(*block)].reshape(-1)
+        result = library, None if self.predicting else self._by_time(self.Y_query, block)
         if keep:
             self.columns_kept[block] = result
         return result
@@ -98,8 +108,9 @@ class _Scorer(BatchedScorer):
         design = torch.cat([torch.ones_like(design[:, :, :1]), design], dim=2)
         products = design.index_select(2, self.left).mul_(design.index_select(2, self.right))
         del design
-        # Predictions of a query part wait for the other parts: that is for one block of targets at a time.
-        rounds = [[block] for block in blocks] if self.keeps_all and q_step < self.n_q else [blocks]
+        # For "dcorr" a part of the queries waits for the others: that is for one block of targets at a time.
+        waits = self.keeps_all and not self.predicting
+        rounds = [[block] for block in blocks] if waits and q_step < self.n_q else [blocks]
         for blocks in rounds:
             kept = {}
             for q0 in range(0, self.n_q, q_step):
@@ -111,6 +122,11 @@ class _Scorer(BatchedScorer):
                     y_lib, y_query = self._columns(block, keep)
                     columns = y_lib.shape[1]
                     predicted = table.view(-1, self.lib_rows) @ y_lib
+                    if self.predicting:
+                        predicted = predicted.view(n_x, n_q, -1, self.e_y).permute(1, 3, 2, 0)
+                        self._store_predictions(predicted, q0, q1, block, x0, x1)
+                        del predicted, y_lib, y_query
+                        continue
                     if self.keeps_all:
                         if not q0:
                             kept[block] = self._new((n_x, columns, self.row))

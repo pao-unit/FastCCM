@@ -10,7 +10,7 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
-- Compiled CPU and CUDA kernels for float32 simplex and S-Map scores, with PyTorch as the fallback.
+- Compiled CPU and CUDA kernels for float32 simplex and S-Map, with PyTorch as the fallback.
 
 ## Performance
 
@@ -27,10 +27,10 @@ Simplex and S-Map timings with `E=5` and `exclusion_window=5`.
 
 | Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
 |---|---:|---:|---:|---:|
-| 100x100, T=1000 | 0.034857 | 0.109752 | 0.071556 | 0.989429 |
-| 200x200, T=1000 | 0.076505 | 0.304579 | 0.161595 | 2.514894 |
-| 800x800, T=500 | 0.165802 | 1.278443 | 0.341799 | 8.798626 |
-| 100x100, T=8000 | 1.073119 | 2.778812 | 5.743189 | 33.027999 |
+| 100x100, T=1000 | 0.034857 | 0.109752 | 0.070349 | 0.989429 |
+| 200x200, T=1000 | 0.076505 | 0.304579 | 0.162497 | 2.514894 |
+| 800x800, T=500 | 0.165802 | 1.278443 | 0.330491 | 8.798626 |
+| 100x100, T=8000 | 1.073119 | 2.778812 | 5.809742 | 33.027999 |
 
 #### Flat arrays
 
@@ -56,10 +56,10 @@ only its first row uses the kernel.
 
 | Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
 |---|---:|---:|---:|---:|
-| T=2000 | 0.003711 | 0.005739 | 0.014716 | 0.015617 |
-| T=8000 | 0.034388 | 0.035062 | 0.131382 | 0.210910 |
-| T=32000 | 0.400409 | 0.412743 | 1.872999 | 3.410963 |
-| T=128000 | 7.158160 | 7.241219 | 31.015326 | 56.602423 |
+| T=2000 | 0.003711 | 0.005739 | 0.008511 | 0.015617 |
+| T=8000 | 0.034388 | 0.035062 | 0.092184 | 0.210910 |
+| T=32000 | 0.400409 | 0.412743 | 1.634865 | 3.410963 |
+| T=128000 | 7.158160 | 7.241219 | 31.641426 | 56.602423 |
 
 See the full [CPU](scripts/README_CPU.md) and [GPU](scripts/README_GPU.md)
 benchmark reports for settings, ranges, and CPU-utilization results.
@@ -96,6 +96,8 @@ the CPU and on CUDA devices, for every metric. All other calls use PyTorch, as
 does every call when the kernel is not available. Pass `backend="torch"` or
 `backend="fused"` to choose explicitly. For `metric="dcorr"` the kernels store
 no tables of distances, so it also works for large matrices and long series.
+
+`predict_matrix` uses the CUDA kernels as well. On the CPU it uses PyTorch.
 
 - **CPU:** installing from source compiles the kernels when a C compiler is
   available. Without one, the install still succeeds. The S-Map kernel needs GCC

@@ -1,6 +1,6 @@
 """
 What the simplex and the S-Map kernels share: compiled programs, scoring sources
-in batches that fit the GPU's memory, and the metrics.
+in batches that fit the GPU's memory, the metrics, and returning predictions.
 """
 import math
 from importlib.resources import files
@@ -54,7 +54,8 @@ def free_bytes(device, enough):
 
 class BatchedScorer:
     """
-    Fills `self.out`, shaped (n_sizes, E_y, n_Y, n_X), batch by batch.
+    Fills `self.out` batch by batch: scores shaped (n_sizes, E_y, n_Y, n_X), or
+    without `Y_query` the predictions, shaped (1, n_query, E_y, n_Y, n_X).
 
     Next to the inputs, which FastCCM has loaded by then, a batch stays inside
     `self.allowance`, taken from `memory_budget_gb` and from what is free on the
@@ -63,7 +64,8 @@ class BatchedScorer:
 
     Subclasses provide `_score_sources(x0)`, which scores as many sources from
     `x0` on as fit and returns where to go on. What their kernels keep of the
-    predictions, sums or for "dcorr" all of them, they hand to `_store`.
+    predictions, sums or for "dcorr" all of them, they hand to `_store`, and
+    predictions to return to `_store_predictions`.
     """
 
     def __init__(self, X_lib, X_query, Y_lib, Y_query, budget_bytes, n_sizes, metric, logger):
@@ -74,18 +76,21 @@ class BatchedScorer:
         self.n_ts_y, _, self.e_y = Y_lib.shape
         self.n_y = self.n_ts_y * self.e_y
         self.n_sizes, self.metric = n_sizes, metric
-        self.keep, self.n_sums = KERNEL_KEEPS[metric]
-        self.keeps_all = metric == "dcorr"  # predictions, not sums
+        self.predicting = Y_query is None
+        self.keep, self.n_sums = KERNEL_KEEPS["dcorr" if self.predicting else metric]
+        self.keeps_all = self.n_sums == 0  # predictions, not sums
         self.row = -(-self.n_q // 4) * 4  # of predictions, which are read four at a time
         self.failed = torch.zeros(1, dtype=torch.int32, device=self.device)
         self.columns_kept = {}  # the target columns, when one block holds them all
 
         # The inputs are there either way, so a budget they already fill still
         # leaves a quarter of itself for the work, as in the PyTorch path.
-        inputs = sum(t.numel() * t.element_size() for t in (X_lib, X_query, Y_lib, Y_query))
+        inputs = sum(t.numel() * t.element_size() for t in (X_lib, X_query, Y_lib, Y_query) if t is not None)
         allowance = max(0.9 * budget_bytes - inputs, budget_bytes / 4)
         self.allowance = int(min(allowance, 0.8 * free_bytes(self.device, allowance / 0.8)))
         shape = (n_sizes, 1 if metric == "neg_nrmse" else self.e_y, self.n_ts_y, self.n_x)
+        if self.predicting:
+            shape = (1, self.n_q, self.e_y, self.n_ts_y, self.n_x)
         if 4 * math.prod(shape) <= self.allowance / 2:
             self.out = self._new(shape)
             self.allowance -= 4 * math.prod(shape)
@@ -96,7 +101,7 @@ class BatchedScorer:
         self._sum_targets()
 
     def run(self):
-        """The scores, or None if some query had no usable neighbor. Large results are on the CPU."""
+        """The result, or None if some query had no usable neighbor. A large one is on the CPU."""
         done = 0
         while done < self.n_x:
             try:
@@ -119,7 +124,7 @@ class BatchedScorer:
         """The means of the targets, and their sums and sums of squares around these, as [series, dimension]."""
         self.mean = self._new((self.n_ts_y, self.e_y)).zero_()
         self.truth = self._new((2, self.n_ts_y, self.e_y), torch.float64).zero_()
-        if self.metric not in ("corr", "neg_nrmse"):
+        if self.predicting or self.metric not in ("corr", "neg_nrmse"):
             return
         step = max(1, self.allowance // (32 * self.n_q * self.e_y))
         for y0 in range(0, self.n_ts_y, step):
@@ -128,6 +133,31 @@ class BatchedScorer:
             rest = self.Y_query[part] - self.mean[part, None]
             self.truth[0, part] = rest.sum(1, dtype=torch.float64)
             self.truth[1, part] = rest.square_().sum(1, dtype=torch.float64)
+
+    def _centre_library(self):
+        """Predict around the targets' means, which keeps float32 rounding relative to their spread."""
+        step = max(1, self.allowance // (16 * self.n_lib * self.e_y))
+        for y0 in range(0, self.n_ts_y, step):
+            part = self.Y_lib[y0:y0 + step]
+            self.mean[y0:y0 + step] = part.nan_to_num(0.0, 0.0, 0.0).mean(1, dtype=torch.float64).float()
+
+    def _plan_predictions(self, left, per_source, per_query, per_column, step):
+        """
+        How many of the `left` sources, of the queries and of the target columns
+        to predict at once, from the bytes each of them takes.
+
+        Results lead with the queries. So this takes as many sources as fit with
+        a few queries, and then as many queries as fit: parts of the result that
+        hold every source are copied to the CPU in one piece.
+        """
+        few = min(self.n_q, 256, max(16, 32768 // left))  # enough to keep the GPU busy
+        pair = 12  # a prediction, as computed, as laid out for the result and on its way to the CPU
+        columns = min(self.n_y, max(64, int(self.allowance / 3 / (per_column + pair * few))))
+        rest = self.allowance - per_column * columns
+        per_query += pair * columns
+        sources = max(1, min(left, MAX_GRID, int(rest // (per_source + few * per_query))))
+        queries = max(1, int((rest / sources - per_source) // per_query))
+        return sources, min(self.n_q, queries if queries < step else queries // step * step), columns
 
     def _target_blocks(self, columns):
         """(first, last) series of blocks of at most `columns` target columns, but at least one series."""
@@ -150,6 +180,12 @@ class BatchedScorer:
                            len(kept), rows, y1 - y0, self.e_y, self.n_q, _SUMMED.index(self.metric))
         scores = scores.reshape(-1, y1 - y0, self.n_sizes, x1 - x0)
         self.out[:, :, y0:y1, x0:x1] = scores.permute(2, 0, 1, 3).float()
+
+    def _store_predictions(self, predicted, q0, q1, block, x0, x1):
+        """Put predictions of the queries [q0, q1), shaped (query, E_y, series, source), into the result."""
+        y0, y1 = block
+        predicted += self.mean[y0:y1].T[None, :, :, None]
+        self.out[0, q0:q1, :, y0:y1, x0:x1] = predicted
 
     def _distance_correlations(self, predicted, block):
         """

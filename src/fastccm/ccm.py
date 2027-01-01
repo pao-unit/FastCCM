@@ -500,6 +500,13 @@ class PairwiseCCM:
             `"auto"` applies a device-aware policy: unsplit on CUDA, calibrated
             chunking on CPU.
             When this argument is omitted, the auto policy is used by default.
+        backend : {"auto", "torch", "fused"}, optional
+            "fused" predicts float32 series in the compiled CUDA kernels that
+            `score_matrix` uses, without the batch sizes or the `xtwx_precompute`
+            and `xtwy_precompute` options. Results too large for
+            `memory_budget_gb` or the free GPU memory are put together on the CPU.
+            "auto" uses a kernel where it applies, and PyTorch otherwise, as on the
+            CPU; "fused" raises if it cannot run.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -1141,12 +1148,11 @@ class PairwiseCCM:
             predict_output_bytes = pred_bytes
             self._log_predict_output_allocation(pred_shape, pred_bytes)
 
-        fused_sizes = []
-        if mode == "score":
-            fused_sizes = [min(int(size), min_len - tp) for size in (library_sizes or [library_size_res])]
+        points = (min_len if mode == "score" else min_len_lib) - tp
+        fused_sizes = [min(int(size), points) for size in (library_sizes or [library_size_res])]
         use_fused = self.__use_fused_kernel(
             kwargs.get("backend", "auto"), method=method, mode=mode, metric=metric,
-            library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else 0,
+            library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else min_len_pred,
             **({"x_dims": x_dims, "nbrs_num": nbrs_num} if method == "simplex" else {"theta": theta}),
         )
         # S-Map weights depend on the whole library, so its sizes share no scan.
@@ -2081,7 +2087,7 @@ class PairwiseCCM:
             raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
         cuda = self.device.startswith("cuda")
         applies = (
-            mode == "score" and sample_size >= 1 and min(library_sizes) >= 1
+            (mode == "score" or cuda) and sample_size >= 1 and min(library_sizes) >= 1
             and self.__fused_kernel_applies(backend, method, metric)
         )
         if method == "smap":
@@ -2096,8 +2102,8 @@ class PairwiseCCM:
             limits = f"libraries of at least nbrs_num points (on CUDA at most {cuda_simplex.MAX_NEIGHBORS} neighbors)"
         if backend == "fused" and not applies:
             raise ValueError(
-                "backend='fused' needs score_matrix, float32 dtypes, either a CUDA device or "
-                f"device='cpu' with the compiled extensions, and {limits}."
+                "backend='fused' needs float32 dtypes, a CUDA device (score_matrix also takes "
+                f"device='cpu' with the compiled extensions), and {limits}."
             )
         if (backend == "auto" and applies and method == "simplex" and metric != "dcorr"
                 and not cuda and _MATRIX_UNIT and len(library_sizes) == 1):
@@ -2108,7 +2114,10 @@ class PairwiseCCM:
         return applies
 
     def __cuda_scores(self, kernel, *args, required):
-        """Scores as (n_sizes, E_y, n_Y, n_X), or None when the kernels cannot be compiled here."""
+        """
+        Scores as (n_sizes, E_y, n_Y, n_X), predictions as (1, n_query, E_y, n_Y, n_X),
+        or None when the kernels cannot be compiled here.
+        """
         self._release_nbr_workspace()  # only the PyTorch path uses it
         try:
             out = kernel.scores(
