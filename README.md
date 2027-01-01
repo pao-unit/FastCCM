@@ -14,7 +14,9 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 
 ## Performance
 
-Average runtime over three runs. All inputs use `float32`.
+Average runtime over three runs. All inputs are random noise in `float32`. Simplex
+on the CPU is faster for long series with more structure, see `neighbor_search`
+under [Compiled kernels](#compiled-kernels).
 
 ### Apple M2 16GB CPU, 8 threads
 
@@ -27,10 +29,10 @@ Simplex and S-Map timings with `E=5` and `exclusion_window=5`.
 
 | Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
 |---|---:|---:|---:|---:|
-| 100x100, T=1000 | 0.034857 | 0.109752 | 0.070349 | 0.989429 |
-| 200x200, T=1000 | 0.076505 | 0.304579 | 0.162497 | 2.514894 |
-| 800x800, T=500 | 0.165802 | 1.278443 | 0.330491 | 8.798626 |
-| 100x100, T=8000 | 1.073119 | 2.778812 | 5.809742 | 33.027999 |
+| 100x100, T=1000 | 0.028848 | 0.109752 | 0.070349 | 0.989429 |
+| 200x200, T=1000 | 0.057133 | 0.304579 | 0.162497 | 2.514894 |
+| 800x800, T=500 | 0.151542 | 1.278443 | 0.330491 | 8.798626 |
+| 100x100, T=8000 | 0.296318 | 2.778812 | 5.809742 | 33.027999 |
 
 #### Flat arrays
 
@@ -38,14 +40,14 @@ Simplex timings with `E=5` and `exclusion_window=5`.
 
 | Sources | Targets | T | Simplex (s) | Simplex, PyTorch (s) |
 |---:|---:|---:|---:|---:|
-| 1000 | 1 | 1000 | 0.340160 | 0.661596 |
-| 5000 | 1 | 1000 | 1.709807 | 3.375876 |
-| 20000 | 1 | 1000 | 7.560214 | 15.949553 |
-| 20000 | 1 | 2000 | 19.982679 | 65.050155 |
-| 1 | 1000 | 1000 | 0.016547 | 0.023005 |
-| 1 | 5000 | 1000 | 0.075851 | 0.105237 |
-| 1 | 20000 | 1000 | 0.333413 | 0.424129 |
-| 1 | 20000 | 2000 | 0.674621 | 0.753461 |
+| 1000 | 1 | 1000 | 0.276245 | 0.661596 |
+| 5000 | 1 | 1000 | 1.431596 | 3.375876 |
+| 20000 | 1 | 1000 | 5.895341 | 15.949553 |
+| 20000 | 1 | 2000 | 12.201437 | 65.050155 |
+| 1 | 1000 | 1000 | 0.014542 | 0.023005 |
+| 1 | 5000 | 1000 | 0.070802 | 0.105237 |
+| 1 | 20000 | 1000 | 0.313562 | 0.424129 |
+| 1 | 20000 | 2000 | 0.673161 | 0.753461 |
 
 #### Single time series
 
@@ -105,6 +107,16 @@ large matrices and long series.
   two seconds and needs no CUDA toolkit. The result is stored in
   `~/.cache/fastccm` (or `FASTCCM_CACHE_DIR`) for later runs. The kernels split
   the work to fit `memory_budget_gb` and the free GPU memory.
+
+For simplex on the CPU, `neighbor_search` chooses how neighbors are found. The
+result is the same either way.
+
+- `"auto"` (default) searches a k-d tree from 512 library points on. It goes back
+  to comparing all points where the tree rules out too few of them, as for wide
+  embeddings of noise.
+- `"tree"` always uses the tree.
+- `"scan"` always compares every query with the whole library, so its time does
+  not depend on the data.
 
 ## Input format
 

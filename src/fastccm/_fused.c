@@ -1,9 +1,9 @@
 /*
  * Simplex cross mapping scored by a metric, one query at a time.
  *
- * For each source and query: squared distances to the library, the k nearest
- * columns, exponential weights, the weighted average of every target, and the
- * running sums the metric needs. Nothing of size queries x library or queries x
+ * For each source and query: the k nearest library columns, see _neighbors.h,
+ * exponential weights, the weighted average of every target, and the running
+ * sums the metric needs. Nothing of size queries x library or queries x
  * targets is ever stored, so the work stays in cache. Only a metric that needs
  * all predictions at once gets them, see `keep`.
  *
@@ -13,12 +13,11 @@
  * No threading here. `run` handles a block of sources and queries without the
  * GIL, and utils/fused_simplex.py hands disjoint blocks to a thread pool.
  */
-#include "_kernel.h"
+#include "_neighbors.h"
 
 #define QUERY_BLOCK 256 /* queries summed in float32 before moving to float64 */
 #define DIST_BLOCK 1024 /* library columns per distance block (fits L1) */
 #define TARGET_BLOCK 512
-#define SCAN 32
 
 typedef struct {
     Py_ssize_t n_x, e_max, n_lib, n_query, n_y, n_sizes, k_max, exclusion;
@@ -27,55 +26,11 @@ typedef struct {
     const float *y_lib;    /* [n_lib][n_y] */
     const float *y_query;  /* [n_query][n_y] */
     const long long *dims, *nbrs, *sizes, *lib_time, *query_time;
-    int keep;
+    int keep, search;
+    Forest **forests;      /* [n_x], or NULL to grow them here, each while its source is in use */
     double *sums;          /* [sums_kept][n_sizes][n_x][n_y] */
     float *preds;          /* [n_sizes][n_x][n_query][n_y], instead of sums if keep is PREDICTIONS */
 } Job;
-
-INLINE void distances(const float *RESTRICT lib, Py_ssize_t stride, const float *RESTRICT q,
-                      Py_ssize_t dim, Py_ssize_t m, float *RESTRICT d) {
-    Py_ssize_t e = 0, j;
-    for (j = 0; j < m; j++) d[j] = 0.0f;
-    for (; e + 4 <= dim; e += 4) {
-        const float *RESTRICT l0 = lib + e * stride, *RESTRICT l1 = l0 + stride;
-        const float *RESTRICT l2 = l1 + stride, *RESTRICT l3 = l2 + stride;
-        const float q0 = q[e], q1 = q[e + 1], q2 = q[e + 2], q3 = q[e + 3];
-        for (j = 0; j < m; j++) {
-            const float a = l0[j] - q0, b = l1[j] - q1, c = l2[j] - q2, f = l3[j] - q3;
-            d[j] += a * a + b * b + c * c + f * f;
-        }
-    }
-    for (; e < dim; e++) {
-        const float *RESTRICT l0 = lib + e * stride;
-        const float q0 = q[e];
-        for (j = 0; j < m; j++) { const float a = l0[j] - q0; d[j] += a * a; }
-    }
-}
-
-/* Merge d[0..m) into the ascending running k nearest. NaN never enters. */
-INLINE void select_nearest(const float *RESTRICT d, Py_ssize_t m, Py_ssize_t base,
-                           const long long *lib_time, long long query_time, long long exclusion,
-                           Py_ssize_t k, float *RESTRICT best, Py_ssize_t *RESTRICT where) {
-    Py_ssize_t j, t;
-    for (j = 0; j < m; j += SCAN) {
-        const Py_ssize_t n = m - j < SCAN ? m - j : SCAN;
-        const float bar = best[k - 1];
-        int any = 0;
-        if (n == SCAN) { for (t = 0; t < SCAN; t++) any |= d[j + t] < bar; } else any = 1;
-        if (!any) continue;
-        for (t = 0; t < n; t++) {
-            const float v = d[j + t];
-            Py_ssize_t p;
-            long long lag;
-            if (!(v < best[k - 1])) continue;
-            lag = lib_time[base + j + t] - query_time;
-            if (lag <= exclusion && -lag <= exclusion) continue;
-            for (p = k - 1; p > 0 && best[p - 1] > v; p--) { best[p] = best[p - 1]; where[p] = where[p - 1]; }
-            best[p] = v;
-            where[p] = base + j + t;
-        }
-    }
-}
 
 /* Predict one block of targets. */
 INLINE void predict(const Job *job, const float *w, const Py_ssize_t *where, Py_ssize_t k,
@@ -110,14 +65,24 @@ INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0
     float *acc = malloc(acc_len * sizeof(float));
     float *best = malloc((size_t)k_max * sizeof(float)), *w = malloc((size_t)k_max * sizeof(float));
     Py_ssize_t *where = malloc((size_t)k_max * sizeof(Py_ssize_t));
+    Py_ssize_t *opened = malloc((size_t)n_sizes * sizeof(Py_ssize_t)); /* boxes so far, -1: now scanning */
+    float *near = malloc((size_t)(job->n_lib / (LEAF * GROUP) + 32) * sizeof(float));
+    Forest *grown = NULL;
     float d[DIST_BLOCK], pred[TARGET_BLOCK];
     int status = 0;
     Py_ssize_t x, b0, q, s, i, y, j0;
 
-    if (!acc || !best || !w || !where) { status = -1; goto done; }
+    if (!acc || !best || !w || !where || !opened || !near) { status = -1; goto done; }
     for (x = x0; x < x1; x++) {
         const Py_ssize_t dim = (Py_ssize_t)job->dims[x], k = (Py_ssize_t)job->nbrs[x];
         const float *lib = job->x_lib + x * job->e_max * job->n_lib;
+        const Forest *forest = job->forests ? job->forests[x] : NULL;
+        if (!forest && job->search != SEARCH_SCAN) {
+            fell(grown);
+            forest = grown = plant(lib, job->n_lib, dim, job->sizes, n_sizes, job->lib_time, job->search);
+            if (!grown) { status = -1; goto done; }
+        }
+        for (s = 0; s < n_sizes; s++) opened[s] = forest && forest->trees[s] ? 0 : -1;
         for (b0 = q0; b0 < q1; b0 += QUERY_BLOCK) {
             const Py_ssize_t b1 = b0 + QUERY_BLOCK < q1 ? b0 + QUERY_BLOCK : q1;
             memset(acc, 0, acc_len * sizeof(float));
@@ -130,7 +95,14 @@ INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0
                     const Py_ssize_t to = (Py_ssize_t)job->sizes[s];
                     float nearest, total = 0.0f;
                     Py_ssize_t used = 0;
-                    for (j0 = from; j0 < to; j0 += DIST_BLOCK) {
+                    if (opened[s] >= 0) {
+                        const Tree *tree = forest->trees[s];
+                        const Py_ssize_t done = q - q0 + 1;
+                        opened[s] += search_tree(tree, query, dim, job->query_time[q], job->exclusion, k,
+                                                 near, best, where);
+                        if (job->search == SEARCH_AUTO && done % 16 == 0
+                                && (double)opened[s] > OPEN_LIMIT(dim) * (double)done * (double)tree->leaves) opened[s] = -1;
+                    } else for (j0 = from; j0 < to; j0 += DIST_BLOCK) {
                         const Py_ssize_t m = to - j0 < DIST_BLOCK ? to - j0 : DIST_BLOCK;
                         distances(lib + j0, job->n_lib, query, dim, m, d);
                         select_nearest(d, m, j0, job->lib_time, job->query_time[q],
@@ -169,7 +141,8 @@ INLINE int run_block(const Job *job, Py_ssize_t x0, Py_ssize_t x1, Py_ssize_t q0
         }
     }
 done:
-    free(acc); free(best); free(w); free(where);
+    fell(grown);
+    free(acc); free(best); free(w); free(where); free(opened); free(near);
     return status;
 }
 
@@ -189,18 +162,70 @@ static int dispatch(const Job *j, Py_ssize_t a, Py_ssize_t b, Py_ssize_t c, Py_s
 static int dispatch(const Job *j, Py_ssize_t a, Py_ssize_t b, Py_ssize_t c, Py_ssize_t d) { return run_block(j, a, b, c, d); }
 #endif
 
+static void drop(PyObject *capsule) { fell(PyCapsule_GetPointer(capsule, "forest")); }
+
+static PyObject *py_plant(PyObject *self, PyObject *args) {
+    /* x_lib | dims sizes lib_time */
+    Py_buffer v[4];
+    Py_ssize_t n_x, e_max, n_lib, n_sizes, x, i;
+    Forest *forest = NULL;
+    PyObject *capsule;
+    int search, ok;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*y*y*y*(nnnn)ni", &v[0], &v[1], &v[2], &v[3], &n_x, &e_max, &n_lib, &n_sizes, &x, &search))
+        return NULL;
+    ok = v[0].len == n_x * e_max * n_lib * 4 && v[1].len == n_x * 8 && v[2].len == n_sizes * 8 && v[3].len == n_lib * 8;
+    ok &= 0 <= x && x < n_x && n_lib <= INT32_MAX;
+    if (ok) {
+        const long long dim = ((const long long *)v[1].buf)[x], *sizes = v[2].buf;
+        ok &= dim >= 1 && dim <= e_max;
+        for (i = 0; i < n_sizes; i++) ok &= sizes[i] >= (i ? sizes[i - 1] : 1) && sizes[i] <= n_lib;
+        if (ok) {
+            Py_BEGIN_ALLOW_THREADS
+            forest = plant((const float *)v[0].buf + x * e_max * n_lib, n_lib, (Py_ssize_t)dim, sizes, n_sizes, v[3].buf, search);
+            Py_END_ALLOW_THREADS
+        }
+    }
+    for (i = 0; i < 4; i++) PyBuffer_Release(&v[i]);
+    if (!ok) { PyErr_SetString(PyExc_ValueError, "inconsistent kernel arguments"); return NULL; }
+    if (!forest) return PyErr_NoMemory();
+    capsule = PyCapsule_New(forest, "forest", drop);
+    if (!capsule) fell(forest);
+    return capsule;
+}
+
+/* The trees of every source from a list of capsules, or NULL with an exception. */
+static Forest **unpack(PyObject *list, const Job *job) {
+    Forest **forests;
+    Py_ssize_t i;
+    if (!PyList_Check(list) || PyList_GET_SIZE(list) != job->n_x) {
+        PyErr_SetString(PyExc_ValueError, "needs the trees of every source");
+        return NULL;
+    }
+    forests = malloc((size_t)(job->n_x + 1) * sizeof *forests);
+    if (!forests) { PyErr_NoMemory(); return NULL; }
+    for (i = 0; i < job->n_x; i++) {
+        forests[i] = PyCapsule_GetPointer(PyList_GET_ITEM(list, i), "forest");
+        if (forests[i] && (forests[i]->dim != job->dims[i] || forests[i]->n_lib != job->n_lib || forests[i]->n_sizes != job->n_sizes))
+            PyErr_SetString(PyExc_ValueError, "trees of another library");
+        if (PyErr_Occurred()) { free(forests); return NULL; }
+    }
+    return forests;
+}
+
 static PyObject *py_run(PyObject *self, PyObject *args) {
     /* x_lib x_query y_lib y_query | dims nbrs sizes lib_time query_time | sums or predictions */
     Py_buffer v[10];
     Job job;
+    PyObject *trees;
     Py_ssize_t x0, x1, q0, q1, i, want[10];
     int status = 0, ok = 1;
     (void)self;
     memset(&job, 0, sizeof job);
-    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*y*w*(nnnnnnn)(nnnn)i",
+    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*y*y*w*(nnnnnnn)(nnnn)iiO",
                           &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9],
                           &job.n_x, &job.e_max, &job.n_lib, &job.n_query, &job.n_y, &job.n_sizes, &job.exclusion,
-                          &x0, &x1, &q0, &q1, &job.keep))
+                          &x0, &x1, &q0, &q1, &job.keep, &job.search, &trees))
         return NULL;
     want[0] = job.n_x * job.e_max * job.n_lib * 4;
     want[1] = job.n_x * job.n_query * job.e_max * 4;
@@ -213,6 +238,8 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
     want[9] = job.n_sizes * job.n_x * job.n_y * (job.keep == PREDICTIONS ? job.n_query * 4 : sums_kept(job.keep) * 8);
     for (i = 0; i < 10; i++) ok &= v[i].len == want[i];
     ok &= CORRELATION <= job.keep && job.keep <= PREDICTIONS;
+    ok &= SEARCH_SCAN <= job.search && job.search <= SEARCH_TREE;
+    if (job.n_lib > INT32_MAX) job.search = SEARCH_SCAN; /* trees store 32-bit columns */
     ok &= job.n_sizes > 0 && 0 <= x0 && x0 <= x1 && x1 <= job.n_x && 0 <= q0 && q0 <= q1 && q1 <= job.n_query;
     if (ok) {
         job.x_lib = v[0].buf; job.x_query = v[1].buf; job.y_lib = v[2].buf; job.y_query = v[3].buf;
@@ -226,11 +253,16 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
         for (i = 0; i < job.n_sizes; i++)
             ok &= job.sizes[i] >= (i ? job.sizes[i - 1] : 1) && job.sizes[i] <= job.n_lib;
     }
+    if (ok && job.search != SEARCH_SCAN && trees != Py_None) {
+        job.forests = unpack(trees, &job);
+        if (!job.forests) { for (i = 0; i < 10; i++) PyBuffer_Release(&v[i]); return NULL; }
+    }
     if (ok && x0 < x1) {
         Py_BEGIN_ALLOW_THREADS
         status = dispatch(&job, x0, x1, q0, q1);
         Py_END_ALLOW_THREADS
     }
+    free(job.forests);
     for (i = 0; i < 10; i++) PyBuffer_Release(&v[i]);
     if (!ok) { PyErr_SetString(PyExc_ValueError, "inconsistent kernel arguments"); return NULL; }
     if (status < 0) return PyErr_NoMemory();
@@ -238,6 +270,7 @@ static PyObject *py_run(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef methods[] = {
+    {"plant", py_plant, METH_VARARGS, "The k-d trees of one source, for runs that share them."},
     {"run", py_run, METH_VARARGS, "Add one block's sums, or store its predictions; False if a query has no usable neighbour."},
     {NULL, NULL, 0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_fused", NULL, -1, methods, NULL, NULL, NULL, NULL};

@@ -295,6 +295,13 @@ class PairwiseCCM:
             options. The CUDA kernels split their work to fit `memory_budget_gb`
             and the free GPU memory. "auto" uses a kernel where it applies and is
             faster, and PyTorch otherwise; "fused" raises if it cannot run.
+        neighbor_search : {"auto", "tree", "scan"}, optional
+            How the CPU kernel for simplex finds neighbors. All give the same
+            result. "scan" compares every query with the whole library, and "tree"
+            skips most of it with a k-d tree, which is much faster for long series
+            unless their embeddings are wide and noisy. "auto" uses a tree from 512
+            library points and 64 queries on, for as long as it rules out enough of
+            them. Everything else compares all points: there, "tree" raises.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -507,6 +514,8 @@ class PairwiseCCM:
             `memory_budget_gb` or the free GPU memory are put together on the CPU.
             "auto" uses a kernel where it applies and is faster, and PyTorch
             otherwise; "fused" raises if it cannot run.
+        neighbor_search : {"auto", "tree", "scan"}, optional
+            How the CPU kernel for simplex finds neighbors, as in `score_matrix`.
         theta : float, optional (smap only)
             Local weighting strength; larger values induce steeper locality.
             Default is 1.0.
@@ -1150,9 +1159,11 @@ class PairwiseCCM:
 
         points = (min_len if mode == "score" else min_len_lib) - tp
         fused_sizes = [min(int(size), points) for size in (library_sizes or [library_size_res])]
+        neighbor_search = kwargs.get("neighbor_search", "auto")
         use_fused = self.__use_fused_kernel(
             kwargs.get("backend", "auto"), method=method, metric=metric,
             library_sizes=fused_sizes, sample_size=sample_size_res if mode == "score" else min_len_pred,
+            neighbor_search=neighbor_search,
             **({"x_dims": x_dims, "nbrs_num": nbrs_num} if method == "simplex" else {"theta": theta}),
         )
         # S-Map weights depend on the whole library, so its sizes share no scan.
@@ -1194,7 +1205,8 @@ class PairwiseCCM:
                 )
             rows += (lib_indices, smpl_indices, x_dims)
             if method == "simplex":
-                fused_out = fused_simplex.scores(*rows, nbrs_num, fused_sizes, exclusion_window, metric)
+                fused_out = fused_simplex.scores(
+                    *rows, nbrs_num, fused_sizes, exclusion_window, metric, neighbor_search)
             else:
                 fused_out = fused_smap.scores(*rows, exclusion_window, theta, global_ridge, metric)
             if fused_out is None:
@@ -2087,11 +2099,13 @@ class PairwiseCCM:
             and self.dtype == torch.float32 and self.compute_dtype == torch.float32
         )
 
-    def __use_fused_kernel(self, backend, *, method, metric, library_sizes, sample_size,
+    def __use_fused_kernel(self, backend, *, method, metric, library_sizes, sample_size, neighbor_search,
                            x_dims=None, nbrs_num=None, theta=None):
         """Whether the kernel of this device can score this call and, for "auto", should."""
         if backend not in ("auto", "torch", "fused"):
             raise ValueError("backend must be 'auto', 'torch', or 'fused'.")
+        if neighbor_search not in fused_simplex.NEIGHBOR_SEARCHES:
+            raise ValueError("neighbor_search must be 'auto', 'tree', or 'scan'.")
         cuda = self.device.startswith("cuda")
         applies = (
             sample_size >= 1 and min(library_sizes) >= 1
@@ -2112,6 +2126,13 @@ class PairwiseCCM:
                 "backend='fused' needs float32 dtypes, either a CUDA device or device='cpu' "
                 f"with the compiled extensions, and {limits}."
             )
+        if neighbor_search == "tree":
+            if cuda or method != "simplex" or not applies:
+                raise ValueError(
+                    "neighbor_search='tree' needs the compiled CPU kernel for simplex: method='simplex', device='cpu', "
+                    "float32 dtypes, a backend other than 'torch', and libraries of at least nbrs_num points."
+                )
+            return True
         if (backend == "auto" and applies and method == "simplex" and metric != "dcorr"
                 and not cuda and _MATRIX_UNIT and len(library_sizes) == 1):
             # Distances dominate very wide embeddings over long libraries, and

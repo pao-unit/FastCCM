@@ -8,7 +8,8 @@ flags = ["/O2"] if sys.platform == "win32" else [
     "-O3", "-ffp-contract=fast", "-fno-math-errno", "-fno-trapping-math",
 ]
 extensions = [
-    Extension(f"fastccm.{name}", [f"src/fastccm/{name}.c"], depends=["src/fastccm/_kernel.h"],
+    Extension(f"fastccm.{name}", [f"src/fastccm/{name}.c"],
+              depends=["src/fastccm/_kernel.h", "src/fastccm/_neighbors.h"],
               optional=True, extra_compile_args=flags)
     for name in ("_fused", "_dcorr")
 ]

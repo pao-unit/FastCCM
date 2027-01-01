@@ -84,7 +84,7 @@ def _scores_from_sums(metric, sums, truth, n, *, eps=1e-12, neg_nrmse_T=0.5):
     return error
 
 
-def score(run, metric, n_sizes, n_x, y_query, e_y, work):
+def score(run, metric, n_sizes, n_x, y_query, e_y, work, share=None):
     """
     Scores as an array with shape (n_sizes, E_y, n_Y, n_X), or None if some query
     has no usable neighbor. "neg_nrmse" has one score for all of E_y.
@@ -94,6 +94,8 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
     query among them. It adds to or fills `out` as `keep` says, and returns False
     if a query has no usable neighbor. `y_query` holds the targets,
     [query][series * E_y], and `work` estimates the multiply-adds of all tasks.
+    `share(each, x0, x1)`, if given, prepares what tasks on different queries of
+    the same sources [x0, x1) can share.
     """
     n_query, n_y = y_query.shape
     keep, n_sums = KERNEL_KEEPS[metric]
@@ -102,13 +104,16 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
     threads = _thread_count(work)
     everything = slice(None)
 
-    def split(count):  # sources, or too few of them to go around: queries
+    def split(each, first, last):  # sources, or too few of them to go around: queries
+        count = last - first
         if count >= 2 * threads:
             return [(x0, x1, 0, n_query) for x0, x1 in _blocks(count, 4 * threads)]
+        if share is not None:
+            share(each, first, last)
         return [(0, count, q0, q1) for q0, q1 in _blocks(n_query, threads)]
 
     def sums(each):
-        tasks = split(n_x)
+        tasks = split(each, 0, n_x)
         shape = (n_sums, n_sizes, n_x, n_y)
         if n_x >= 2 * threads:  # the tasks write to disjoint parts
             outputs = [np.zeros(shape)] * len(tasks)
@@ -130,7 +135,7 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
         for x0 in range(0, n_x, step):
             x1 = min(n_x, x0 + step)
             kept = np.empty((n_sizes, x1 - x0, n_query, n_y), dtype=np.float32)
-            if not all(each(lambda task: run(slice(x0, x1), everything, task, keep, kept), split(x1 - x0))):
+            if not all(each(lambda task: run(slice(x0, x1), everything, task, keep, kept), split(each, x0, x1))):
                 return None
             rows = n_sizes * (x1 - x0)
             part = np.empty((n_y // e_y, rows), dtype=np.float32)
@@ -145,13 +150,14 @@ def score(run, metric, n_sizes, n_x, y_query, e_y, work):
     return out.transpose(0, 3, 2, 1).astype(np.float32, order="C")
 
 
-def predict(run, n_x, n_query, y_shift, e_y, work):
+def predict(run, n_x, n_query, y_shift, e_y, work, share=None, shared_bytes=0):
     """
     Predictions as an array with shape (1, n_query, E_y, n_Y, n_X), or None if
     some query has no usable neighbor.
 
-    `run` and `work` are as in `score`. `y_shift` is what the targets were moved
-    by, one value per column, and is added to the predictions again.
+    `run`, `work` and `share` are as in `score`, and `shared_bytes` is what the
+    latter keeps per source. `y_shift` is what the targets were moved by, one
+    value per column, and is added to the predictions again.
     """
     n_y = y_shift.size
     threads = _thread_count(work)
@@ -173,5 +179,15 @@ def predict(run, n_x, n_query, y_shift, e_y, work):
         np.add(kept, y_shift, out=out[0, q0:q1, :, :, x0:x1])
         return usable
 
-    done = _in_threads(threads, lambda each: each(fill, [(x, q) for q in queries for x in sources]))
-    return out if all(done) else None
+    def compute(each):
+        if share is None or len(queries) == 1:
+            return all(each(fill, [(x, q) for q in queries for x in sources]))
+        step = max(1, _KEPT_BYTES // max(1, _LINE * shared_bytes))
+        for first in range(0, len(sources), step):
+            some = sources[first:first + step]
+            share(each, some[0][0], some[-1][1])
+            if not all(each(fill, [(x, q) for q in queries for x in some])):
+                return False
+        return True
+
+    return out if _in_threads(threads, compute) else None
