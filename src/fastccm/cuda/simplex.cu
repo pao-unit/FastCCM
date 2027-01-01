@@ -1,6 +1,7 @@
-// Simplex cross mapping scored by a metric, in two kernels:
+// Simplex cross mapping scored by a metric:
 //   search  : a thread scans the library for its queries and keeps the k nearest points in registers.
-//   predict : a thread predicts one target column for one source and adds the predictions to running sums.
+//   predict : a thread predicts four target columns for one source and adds the predictions to running sums.
+//   predict_shared : the same for many sources, with a few columns of the library in shared memory.
 // Distances are never stored, and predictions only for a metric that needs all of them at once: see keep.cu, which comes
 // in front of this file.
 //
@@ -40,8 +41,8 @@ extern "C" __global__ void search(
     const int* __restrict__ lib_time, const int* __restrict__ query_time,
     const int* __restrict__ nbrs,         // [n_x]
     const int* __restrict__ ends,         // [n_sizes], where each library size stops, in groups of four
-    Nbr* __restrict__ out,                // [n_sizes][n_x][n_q][k_out]
-    int* __restrict__ bad, int n4, int n_sizes, int n_x, int n_q, int k_out, int exclusion)   // exclusion < 0: none
+    Nbr* __restrict__ out,                // [n_sizes][n_x][n_q][k_out], or if by_query [n_q][k_out][n_sizes][n_x]
+    int* __restrict__ bad, int n4, int n_sizes, int n_x, int n_q, int k_out, int exclusion, int by_query)   // exclusion < 0: none
 {
     const int lanes = blockDim.x / SPLIT, lane = threadIdx.x % lanes, seg = threadIdx.x / lanes;
     const int x = blockIdx.y, q0 = (blockIdx.x * lanes + lane) * QT;
@@ -120,7 +121,8 @@ extern "C" __global__ void search(
 #pragma unroll
     for (int s = 0; s < QT; s++) {
         if (q0 + s >= n_q) break;
-        Nbr* o = out + (((size_t)z * n_x + x) * n_q + q0 + s) * k_out;
+        const size_t at = (size_t)z * n_x + x, step = by_query ? (size_t)n_sizes * n_x : 1;
+        Nbr* o = out + (by_query ? (q0 + s) * k_out * step + at : (at * n_q + q0 + s) * k_out);
         if (!(best[s].d[0] < INF)) *bad = 1;
         const float nearest = fmaxf(sqrtf(best[s].d[0]), TINY);
         float w[K], total = 0;
@@ -128,46 +130,160 @@ extern "C" __global__ void search(
         for (int i = 0; i < K; i++) { w[i] = i < k ? expf(-sqrtf(best[s].d[i]) / nearest) : 0.0f; total += w[i]; }
         // Slots without weight point at the nearest row, so a missing target elsewhere cannot leak in as 0 * NaN.
 #pragma unroll
-        for (int i = 0; i < K; i++) { Nbr f; f.w = w[i] / total; f.row = w[i] > 0 ? best[s].row[i] : best[s].row[0]; o[i] = f; }
-        if (k_out > K) { Nbr f; f.w = 0; f.row = best[s].row[0]; o[K] = f; }
+        for (int i = 0; i < K; i++) { Nbr f; f.w = w[i] / total; f.row = w[i] > 0 ? best[s].row[i] : best[s].row[0]; o[i * step] = f; }
+        if (k_out > K) { Nbr f; f.w = 0; f.row = best[s].row[0]; o[K * step] = f; }
     }
     }
 }
 
+#define PAIRS ((K + 1) / 2)
+typedef union { float4 all; float at[4]; } Four;
+
+// Sums of W target columns. They run in float32 and go to the float64 sums in `out` every 256 queries, which keeps
+// float64 out of the registers.
+template <int W> struct Run {
+    float mean[W], s[SUMS][W];
+    __device__ __forceinline__ void clear() {
+#pragma unroll
+        for (int i = 0; i < SUMS; i++)
+#pragma unroll
+            for (int j = 0; j < W; j++) s[i][j] = 0;
+    }
+    __device__ __forceinline__ void add(int j, float v, float t) {          // prediction and target
+#if KEEP == 0
+        v -= mean[j]; t -= mean[j]; s[0][j] += v; s[1][j] += v * v; s[2][j] += v * t;
+#elif KEEP == 1
+        s[0][j] += (v - t) * (v - t);
+#elif KEEP == 2
+        s[0][j] += fabsf(v - t);
+#endif
+    }
+    __device__ __forceinline__ void flush(int j, double* to, size_t next, bool first) const {
+#pragma unroll
+        for (int i = 0; i < SUMS; i++) to[i * next] = first ? (double)s[i][j] : to[i * next] + s[i][j];
+    }
+};
+
+// One thread predicts four neighboring columns, so that each neighbor it loads serves four predictions. `lanes` threads
+// share a source and 4 * lanes columns.
 extern "C" __global__ void predict(
     const Nbr* __restrict__ nbr,          // [n_x][n_q][k_out], k_out even
     const int* __restrict__ nbrs,         // [n_x]
-    const float* __restrict__ y_lib,      // [n_lib][stride]
+    const float* __restrict__ y_lib,      // [n_lib][stride], stride a multiple of 32
     const float* __restrict__ y_query,    // [n_q][stride]
     const float* __restrict__ mean,       // [n_y], of the targets over all queries
     Kept* __restrict__ out, int n_x, int n_q, int n_y, int stride, int k_out,
-    int part, int row, int first)         // part: queries per block. Predictions of query q go to place first + q
+    int part, int lanes, int row, int first)   // part: queries per block. Predictions of query q go to place first + q.
+                                               // part, row and first are multiples of four then
 {
-    const int x = blockIdx.x, y = blockIdx.y * blockDim.x + threadIdx.x, c = blockIdx.z;
-    if (y >= n_y) return;
-    const int q1 = min(n_q, (c + 1) * part);
-    const float* col = y_lib + y;
-    const int pairs = (nbrs[x] + 1) / 2;
-    Sums sums; sums.clear();
-    for (int q = c * part; q < q1;) {
-        const int stop = min(q1, q + 256);
-        for (; q < stop; q++) {
-            const float4* n = (const float4*)(nbr + ((size_t)x * n_q + q) * k_out);
-            float v = 0;
-#define PAIR(i) { const float4 m = n[i]; v += m.x * col[(size_t)__float_as_int(m.y) * stride] + m.z * col[(size_t)__float_as_int(m.w) * stride]; }
-            if (pairs == (K + 1) / 2) {           // all loads of a query are in flight together
+    const int x = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes, c = blockIdx.z;
+    const int y = (blockIdx.y * lanes + threadIdx.x % lanes) * 4;
+    if (x >= n_x || y >= n_y) return;
+    const int q1 = min(n_q, (c + 1) * part), pairs = (nbrs[x] + 1) / 2;
+    const float4* n = (const float4*)(nbr + ((size_t)x * n_q + c * part) * k_out);
+    const float4* lib = (const float4*)(y_lib + y);
+    auto next = [&](float* v) {           // the predictions of the next query
 #pragma unroll
-                for (int i = 0; i < (K + 1) / 2; i++) PAIR(i)
-            } else for (int i = 0; i < pairs; i++) PAIR(i)
+        for (int j = 0; j < 4; j++) v[j] = 0;
+        auto add = [&](const float4 m) {
+            Four a, b;
+            a.all = lib[(size_t)__float_as_int(m.y) * (stride / 4)]; b.all = lib[(size_t)__float_as_int(m.w) * (stride / 4)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[j] += m.x * a.at[j] + m.z * b.at[j];
+        };
+        if (pairs == PAIRS) {             // all loads of a query are in flight together
+            float4 m[PAIRS];
+#pragma unroll
+            for (int i = 0; i < PAIRS; i++) m[i] = n[i];
+#pragma unroll
+            for (int i = 0; i < PAIRS; i++) add(m[i]);
+        } else for (int i = 0; i < pairs; i++) add(n[i]);
+        n += k_out / 2;
+    };
 #if KEEP == 3
-            out[((size_t)x * n_y + y) * row + first + q] = v;
-#else
-            sums.add(v, y_query[(size_t)q * stride + y], mean[y]);
-#endif
+    // Four queries are stored at a time: single values for so many columns at once would not stay in the cache until
+    // their neighbors come.
+    Four kept[4];
+    for (int q = c * part; q < q1; q += 4) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) if (q + i < q1) {
+            float v[4]; next(v);
+#pragma unroll
+            for (int j = 0; j < 4; j++) kept[j].at[i] = v[j];
         }
-        sums.flush();
+#pragma unroll
+        for (int j = 0; j < 4; j++) if (y + j < n_y) *(float4*)(out + ((size_t)x * n_y + y + j) * row + first + q) = kept[j].all;
     }
-#if KEEP < 3
-    sums.store(out + (((size_t)c * SUMS) * n_x + x) * n_y + y, (size_t)n_x * n_y);
+#else
+    const float4* truth = (const float4*)(y_query + (size_t)c * part * stride + y);
+    Run<4> run; run.clear();
+#pragma unroll
+    for (int j = 0; j < 4; j++) run.mean[j] = y + j < n_y ? mean[y + j] : 0;
+    for (int q = c * part; q < q1;) {
+        const int start = q, stop = min(q1, q + 256);
+        for (; q < stop; q++, truth += stride / 4) {
+            float v[4]; next(v);
+            Four t; t.all = *truth;
+#pragma unroll
+            for (int j = 0; j < 4; j++) run.add(j, v[j], t.at[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            if (y + j < n_y) run.flush(j, out + (((size_t)c * SUMS) * n_x + x) * n_y + y + j, (size_t)n_x * n_y, start == c * part);
+        run.clear();
+    }
 #endif
 }
+
+#if KEEP < 3
+// The same sums for many sources and a library short enough to keep 8 * lanes of its columns in shared memory, where a
+// block predicts them for blockDim.x / lanes sources.
+extern "C" __global__ void predict_shared(
+    const Nbr* __restrict__ nbr,          // [n_q][k_out][n_x]
+    const float* __restrict__ y_lib, const float* __restrict__ y_query, const float* __restrict__ mean,
+    double* __restrict__ out, int n_x, int n_q, int n_y, int stride, int k_out, int part, int lanes, int n_lib)
+{
+    extern __shared__ float4 tile[];      // [n_lib][wide]
+    const int wide = 2 * lanes, c = blockIdx.y, source = threadIdx.x / lanes, x = blockIdx.z * (blockDim.x / lanes) + source;
+    const float4* from = (const float4*)y_lib + blockIdx.x * wide;
+    for (int i = threadIdx.x; i < n_lib * wide; i += blockDim.x) tile[i] = from[(size_t)(i / wide) * (stride / 4) + i % wide];
+    __syncthreads();
+    if (x >= n_x) return;
+    // A thread has two groups of four columns. Every other source starts with the second one, for other memory banks.
+    const int lane = threadIdx.x % lanes, at[2] = {lane + (source & 1) * lanes, lane + (~source & 1) * lanes};
+    const int q1 = min(n_q, (c + 1) * part);
+    const Nbr* n = nbr + (size_t)c * part * k_out * n_x + x;
+    const float4* truth = (const float4*)(y_query + (size_t)c * part * stride) + blockIdx.x * wide;
+    Run<8> run; run.clear(); int y[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) { y[j] = (blockIdx.x * wide + at[j / 4]) * 4 + j % 4; run.mean[j] = y[j] < n_y ? mean[y[j]] : 0; }
+    for (int q = c * part; q < q1;) {
+        const int start = q, stop = min(q1, q + 256);
+        for (; q < stop; q++, truth += stride / 4) {
+            float v[8]; Nbr m[2 * PAIRS];
+#pragma unroll
+            for (int j = 0; j < 8; j++) v[j] = 0;
+#pragma unroll
+            for (int i = 0; i < 2 * PAIRS; i++) { m[i] = *n; n += n_x; }
+#pragma unroll
+            for (int i = 0; i < 2 * PAIRS; i += 2)
+#pragma unroll
+                for (int g = 0; g < 2; g++) {
+                    Four a, b; a.all = tile[m[i].row * wide + at[g]]; b.all = tile[m[i + 1].row * wide + at[g]];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) v[4 * g + j] += m[i].w * a.at[j] + m[i + 1].w * b.at[j];
+                }
+#pragma unroll
+            for (int g = 0; g < 2; g++) {
+                Four t; t.all = truth[at[g]];
+#pragma unroll
+                for (int j = 0; j < 4; j++) run.add(4 * g + j, v[4 * g + j], t.at[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (y[j] < n_y) run.flush(j, out + (((size_t)c * SUMS) * n_x + x) * n_y + y[j], (size_t)n_x * n_y, start == c * part);
+        run.clear();
+    }
+}
+#endif

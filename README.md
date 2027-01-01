@@ -106,7 +106,8 @@ large matrices and long series.
 - **CUDA:** the kernels are compiled on first use, which typically takes under
   two seconds and needs no CUDA toolkit. The result is stored in
   `~/.cache/fastccm` (or `FASTCCM_CACHE_DIR`) for later runs. The kernels split
-  the work to fit `memory_budget_gb` and the free GPU memory.
+  the work to fit `memory_budget_gb` (1 by default) and the free GPU memory. With
+  thousands of series, a larger budget such as 8 is faster.
 
 For simplex on the CPU, `neighbor_search` chooses how neighbors are found. The
 result is the same either way.

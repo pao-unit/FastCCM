@@ -17,6 +17,10 @@ import torch
 from ..utils.runtime import is_oom_error
 
 _OUT_OF_MEMORY = 2  # CUDA_ERROR_OUT_OF_MEMORY
+_MAX_THREADS = 0  # CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK
+_MAX_DYNAMIC_SHARED = 8  # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+_MAX_SHARED_OPTIN = 97  # CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+_SHARED_FOR_ALL = 48 << 10  # bytes of shared memory a block gets without asking for more
 _driver_library = None
 
 
@@ -36,6 +40,15 @@ def _check(status, what):
     if status == _OUT_OF_MEMORY:
         raise RuntimeError(f"{what}: CUDA out of memory ({name})")  # worded for is_oom_error
     raise RuntimeError(f"{what}: {name} ({status})")
+
+
+def max_shared_bytes(index):
+    """Shared memory that one block can have on the CUDA device with this index."""
+    torch.cuda.init()
+    device, value = ctypes.c_int(), ctypes.c_int()
+    _check(_driver().cuDeviceGet(ctypes.byref(device), index), "Finding the CUDA device")
+    _check(_driver().cuDeviceGetAttribute(ctypes.byref(value), _MAX_SHARED_OPTIN, device), "Shared memory")
+    return value.value
 
 
 def _nvrtc():
@@ -148,6 +161,12 @@ class Program:
             self._functions[name] = function
         return function
 
+    def max_threads(self, name):
+        """Threads that a block of kernel `name` can have with the registers it takes."""
+        value = ctypes.c_int()
+        _check(_driver().cuFuncGetAttribute(ctypes.byref(value), _MAX_THREADS, self._function(name)), name)
+        return value.value
+
     def launch(self, name, grid, block, *args, shared=0):
         """
         Queue kernel `name` on PyTorch's current stream.
@@ -156,6 +175,8 @@ class Program:
         and `shared` bytes of shared memory per block. Tensors are passed as
         pointers, Python floats as C floats and everything else as a C int.
         """
+        if shared > _SHARED_FOR_ALL:
+            _check(_driver().cuFuncSetAttribute(self._function(name), _MAX_DYNAMIC_SHARED, shared), name)
         values = [ctypes.c_void_p(arg.data_ptr()) if isinstance(arg, torch.Tensor)
                   else ctypes.c_float(arg) if isinstance(arg, float) else ctypes.c_int(arg) for arg in args]
         pointers = (ctypes.c_void_p * len(values))(

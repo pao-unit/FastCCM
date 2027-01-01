@@ -15,11 +15,16 @@ import numpy as np
 import torch
 
 from .batches import MAX_GRID, BatchedScorer, KernelUnavailable, load_program  # noqa: F401
+from .program import max_shared_bytes
 
 MAX_NEIGHBORS = 64
 
-_SEARCH_BLOCK, _PREDICT_BLOCK = 128, 64  # threads per block
-_PREDICT_BLOCKS = 4096  # blocks aimed for in one `predict` launch
+_SEARCH_BLOCK, _PREDICT_BLOCK, _SHARED_BLOCK = 128, 32, 512  # threads per block
+_COLUMNS = 64  # target columns per block of `predict`
+_SOURCES = 1024  # scored at once if memory allows, even if that leaves room for fewer target columns
+_PREDICT_BLOCKS = 16384  # pairs of a source and a block of columns aimed for in one `predict` launch
+_SHARED_BLOCKS = 1024  # blocks aimed for in one `predict_shared` launch
+_RUN = 256  # queries per float32 sum in the kernels
 _COLLECTED = 8  # candidates a thread collects before it sorts them in
 
 
@@ -76,6 +81,11 @@ class _Scorer(BatchedScorer):
             lib_time.int(), torch.zeros(4 * self.n_fours, dtype=torch.int32, device=self.device), 0)
         self.query_time = query_time.int().contiguous()
 
+        # Libraries that are short enough stay in shared memory for eight target
+        # columns per thread that shares a source.
+        fit = 0 if self.keeps_all else max_shared_bytes(self.device.index) // (32 * 4 * self.n_fours)
+        self.shared_lanes = next((lanes for lanes in (4, 2, 1) if lanes <= fit), 0)
+
     def _padded(self, rows, out, dim):
         """Library `rows` copied to where the kernels expect them along `dim` of `out`."""
         for start, count, at in self.pieces:
@@ -96,16 +106,30 @@ class _Scorer(BatchedScorer):
         library = 8 * lib_rows * self.width  # of one source, twice as well
         pair = self.kept_bytes * self.n_sizes
 
-        columns = max(_PREDICT_BLOCK, int(room / 3 / column_bytes(32, self.n_q)) * 32)
-        columns = min(self.n_y, _PREDICT_BLOCK * MAX_GRID, columns)
-        per_source = library + table_row * self.n_q + pair * columns
-        sources = int((room - column_bytes(columns, self.n_q)) // per_source)
+        # Many sources at a time share the target columns in the GPU's caches, so
+        # these come first and then as many columns as still fit.
+        def source_bytes(columns):  # its library is copied before there is anything else
+            return library / 2 + max(library / 2, table_row * self.n_q + pair * columns)
+
+        def fitting(columns):  # sources next to these columns
+            return max(0, int((room - column_bytes(columns, self.n_q)) // source_bytes(columns)))
+
+        most = min(self.n_y, _COLUMNS * MAX_GRID)
+        sources = min(left, MAX_GRID, fitting(most))
+        if sources >= min(left, _SOURCES):
+            return sources, self.n_q, most
+        sources = min(left, _SOURCES, fitting(min(most, 4 * _COLUMNS)) or fitting(min(most, _COLUMNS)))
+        block = _SHARED_BLOCK // self.shared_lanes if self.shared_lanes else 1
+        if sources > block:
+            sources -= sources % block  # whole blocks of `predict_shared`
         if sources >= 1:
-            return min(sources, left, MAX_GRID), self.n_q, columns
+            rest = room - sources * source_bytes(0)
+            columns = int(rest // (sources * pair + column_bytes(32, self.n_q) / 32)) // _COLUMNS * _COLUMNS
+            return sources, self.n_q, min(most, max(_COLUMNS, columns))
 
         # Not even one source fits: take its queries in parts, adding up the sums.
         step = self.queries_per_block
-        columns = min(self.n_y, max(_PREDICT_BLOCK, int(room / 3 / (pair + 8 * (lib_rows + step)))))
+        columns = min(self.n_y, max(_COLUMNS, int(room / 3 / (pair + 8 * (lib_rows + step)))))
         rest = room - library - pair * columns - 8 * self.n_sums * self.n_sizes * self.n_y - column_bytes(columns, 0)
         queries = int(rest // (table_row + 4 * self.width + 8 * columns)) // step * step
         return 1, min(self.n_q, max(step, queries)), columns
@@ -129,6 +153,16 @@ class _Scorer(BatchedScorer):
             self.columns_kept[block] = result
         return result
 
+    def _shared_lanes(self, program, rows, columns):
+        """Threads per source for `predict_shared`, or 0 where `predict` is faster or the GPU too small."""
+        lanes = self.shared_lanes
+        if not lanes or rows * -(-columns // _COLUMNS) < 2048:
+            return 0
+        sources = _SHARED_BLOCK // lanes
+        if rows < 0.7 * sources * -(-rows // sources) or program.max_threads("predict_shared") < _SHARED_BLOCK:
+            return 0
+        return lanes
+
     def _score_sources(self, x0):
         """Score the next sources, as many as fit, and return where to go on."""
         n_x, q_step, y_step = self._plan(self.n_x - x0)
@@ -149,9 +183,10 @@ class _Scorer(BatchedScorer):
         lib = self.X_lib.new_full((n_x, 4 * self.n_fours, self.width), float("nan"))
         lib = self._padded(self.X_lib[x0:x1], lib, 1)
         lib = lib.view(n_x, self.n_fours, 4, self.width).mT.contiguous()
-        max_blocks = max(1, min(_PREDICT_BLOCKS, self.allowance // (64 * max(1, self.n_sums) * _PREDICT_BLOCK)))
+        max_blocks = max(1, min(_PREDICT_BLOCKS, self.allowance // (64 * max(1, self.n_sums) * _COLUMNS)))
         # For "dcorr" a part of the queries waits for the others: that is for one block of targets at a time.
         waits = self.keeps_all and not self.predicting
+        shared_lanes = self._shared_lanes(program, rows, min(y_step, self.n_y))
         rounds = [[block] for block in blocks] if waits and not all_queries else [blocks]
         for blocks in rounds:
             kept = {}
@@ -163,31 +198,46 @@ class _Scorer(BatchedScorer):
                     "search", (-(-n_q // self.queries_per_block), n_x), _SEARCH_BLOCK,
                     lib, self.X_query[x0:x1, q0:q1].contiguous(), self.lib_time, self.query_time[q0:q1],
                     nbrs, self.ends, table, self.failed,
-                    self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion,
+                    self.n_fours, self.n_sizes, n_x, n_q, self.k_even, self.exclusion, int(shared_lanes > 0),
                     shared=8 * self.per_thread * _SEARCH_BLOCK * waiting,
                 )
                 for block in blocks:
                     y_lib, y_query, columns, stride = self._columns(block, q0, q1, keep)
                     # More blocks than sources and targets give: split the queries.
-                    tiles = -(-columns // _PREDICT_BLOCK)
-                    parts = max(1, min(-(-n_q // 32), max_blocks // (rows * tiles)))
-                    part = -(-n_q // parts)
+                    if shared_lanes:
+                        tiles, groups = -(-columns // (8 * shared_lanes)), -(-rows * shared_lanes // _SHARED_BLOCK)
+                        parts = min(-(-_SHARED_BLOCKS // (tiles * groups)),
+                                    self.allowance // (64 * self.n_sums * rows * columns))
+                    else:
+                        lanes = next(n for n in (1, 2, 4, 8, 16) if n == 16 or 4 * n >= columns)
+                        tiles, groups = -(-columns // _COLUMNS), -(-rows * lanes // _PREDICT_BLOCK)
+                        parts = min(-(-n_q // 32), max_blocks // (rows * tiles))
+                    part = -(-n_q // max(1, parts))
+                    # Whole sums, so that scores do not depend on the parts. Predictions are stored four at a time.
+                    whole = _RUN if shared_lanes or part > _RUN else 4 if self.keeps_all else 1
+                    part = -(-part // whole) * whole
                     parts = -(-n_q // part)
                     if self.predicting:
-                        out = self._new((rows, columns, n_q))
+                        row = -(-n_q // 4) * 4
+                        out = self._new((rows, columns, row))
                     elif not self.keeps_all:
                         out = self._new((parts, self.n_sums, rows, columns), torch.float64)
                     elif q0:
                         out = kept[block]
                     else:
                         out = self._new((rows, columns, self.row))
-                    program.launch("predict", (rows, tiles, parts), _PREDICT_BLOCK,
-                                   table, nbrs, y_lib, y_query, self.mean[slice(*block)], out,
-                                   rows, n_q, columns, stride, self.k_even, part,
-                                   *((n_q, 0) if self.predicting else (self.row, q0)))
+                    targets = (y_lib, y_query, self.mean[slice(*block)], out,
+                               rows, n_q, columns, stride, self.k_even, part)
+                    if shared_lanes:
+                        program.launch("predict_shared", (tiles, parts, groups), _SHARED_BLOCK,
+                                       table, *targets, shared_lanes, len(y_lib), shared=32 * shared_lanes * len(y_lib))
+                    else:
+                        program.launch("predict", (groups, tiles, parts), _PREDICT_BLOCK, table, nbrs, *targets, lanes,
+                                       *((row, 0) if self.predicting else (self.row, q0)))
+                    del targets
                     del y_lib, y_query
                     if self.predicting:
-                        out = out.view(n_x, -1, self.e_y, n_q).permute(3, 2, 1, 0)
+                        out = out.view(n_x, -1, self.e_y, row)[..., :n_q].permute(3, 2, 1, 0)
                         self._store_predictions(out, q0, q1, block, x0, x1)
                         del out
                         continue
