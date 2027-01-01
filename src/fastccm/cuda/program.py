@@ -70,7 +70,7 @@ def _compile(source, options, arch):
     target = f"sm_{arch}" if native else f"compute_{max(a for a in known if a <= arch)}"
 
     program, size = ctypes.c_void_p(), ctypes.c_size_t()
-    if lib.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"simplex.cu", 0, None, None):
+    if lib.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"kernels.cu", 0, None, None):
         raise RuntimeError("NVRTC could not read the kernel source")
     try:
         flags = [flag.encode() for flag in (f"-arch={target}", *options)]
@@ -154,10 +154,10 @@ class Program:
 
         `grid` counts blocks along up to three axes, `block` threads per block,
         and `shared` bytes of shared memory per block. Tensors are passed as
-        pointers and everything else as a C int.
+        pointers, Python floats as C floats and everything else as a C int.
         """
-        values = [ctypes.c_void_p(arg.data_ptr()) if isinstance(arg, torch.Tensor) else ctypes.c_int(arg)
-                  for arg in args]
+        values = [ctypes.c_void_p(arg.data_ptr()) if isinstance(arg, torch.Tensor)
+                  else ctypes.c_float(arg) if isinstance(arg, float) else ctypes.c_int(arg) for arg in args]
         pointers = (ctypes.c_void_p * len(values))(
             *[ctypes.cast(ctypes.pointer(value), ctypes.c_void_p) for value in values])
         x, y, z = (*grid, 1, 1)[:3]

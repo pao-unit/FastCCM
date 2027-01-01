@@ -10,7 +10,7 @@ FastCCM computes exact CCM scores equivalent to `pyEDM>=2.3.2`.
 - Separate source and target sets.
 - Vectorized `E`, `tau`, `tp` search and convergence testing.
 - Blocked execution, auto batching, and memmap output for large matrices.
-- Compiled CPU and CUDA kernels for float32 simplex correlation scores, with PyTorch as the fallback.
+- Compiled CPU and CUDA kernels for float32 simplex and S-Map correlation scores, with PyTorch as the fallback.
 
 ## Performance
 
@@ -18,20 +18,19 @@ Average runtime over three runs. All inputs use `float32`.
 
 ### Apple M2 16GB CPU, 8 threads
 
-"PyTorch" is the simplex path that `backend="torch"` selects. S-Map always uses
-PyTorch. The memory budget is 2GB, and 4GB for the flat arrays: larger ones made
-this machine swap.
+"PyTorch" is the path that `backend="torch"` selects. The memory budget is 2GB,
+and 4GB for the flat arrays: larger ones made this machine swap.
 
 #### CCM matrices
 
 Simplex and S-Map timings with `E=5` and `exclusion_window=5`.
 
-| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
-|---|---:|---:|---:|
-| 100x100, T=1000 | 0.034857 | 0.109752 | 0.989429 |
-| 200x200, T=1000 | 0.076505 | 0.304579 | 2.514894 |
-| 800x800, T=500 | 0.165802 | 1.278443 | 8.798626 |
-| 100x100, T=8000 | 1.073119 | 2.778812 | 33.027999 |
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
+|---|---:|---:|---:|---:|
+| 100x100, T=1000 | 0.034857 | 0.109752 | 0.071556 | 0.989429 |
+| 200x200, T=1000 | 0.076505 | 0.304579 | 0.161595 | 2.514894 |
+| 800x800, T=500 | 0.165802 | 1.278443 | 0.341799 | 8.798626 |
+| 100x100, T=8000 | 1.073119 | 2.778812 | 5.743189 | 33.027999 |
 
 #### Flat arrays
 
@@ -51,16 +50,16 @@ Simplex timings with `E=5` and `exclusion_window=5`.
 #### Single time series
 
 Simplex and S-Map self-prediction timings with `E=20` and
-`exclusion_window=10`. On Apple silicon, FastCCM uses PyTorch by default for
+`exclusion_window=10`. On Apple silicon, simplex uses PyTorch by default for
 embeddings this wide (over 14 dimensions) with 2000 or more library points, so
-only the first row uses the kernel.
+only its first row uses the kernel.
 
-| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) |
-|---|---:|---:|---:|
-| T=2000 | 0.003711 | 0.005739 | 0.015617 |
-| T=8000 | 0.034388 | 0.035062 | 0.210910 |
-| T=32000 | 0.400409 | 0.412743 | 3.410963 |
-| T=128000 | 7.158160 | 7.241219 | 56.602423 |
+| Condition | Simplex (s) | Simplex, PyTorch (s) | S-Map (s) | S-Map, PyTorch (s) |
+|---|---:|---:|---:|---:|
+| T=2000 | 0.003711 | 0.005739 | 0.014716 | 0.015617 |
+| T=8000 | 0.034388 | 0.035062 | 0.131382 | 0.210910 |
+| T=32000 | 0.400409 | 0.412743 | 1.872999 | 3.410963 |
+| T=128000 | 7.158160 | 7.241219 | 31.015326 | 56.602423 |
 
 See the full [CPU](scripts/README_CPU.md) and [GPU](scripts/README_GPU.md)
 benchmark reports for settings, ranges, and CPU-utilization results.
@@ -92,13 +91,14 @@ pip install fastccm
 
 ### Compiled kernels
 
-`score_matrix` computes float32 simplex correlations in a compiled kernel on the
-CPU and on CUDA devices. All other calls use PyTorch, as does every call when
-the kernel is not available. Pass `backend="torch"` or `backend="fused"` to
-choose explicitly.
+`score_matrix` computes float32 simplex and S-Map correlations in compiled
+kernels on the CPU and on CUDA devices. All other calls use PyTorch, as does
+every call when the kernel is not available. Pass `backend="torch"` or
+`backend="fused"` to choose explicitly.
 
-- **CPU:** installing from source compiles the kernel when a C compiler is
-  available. Without one, the install still succeeds.
+- **CPU:** installing from source compiles the kernels when a C compiler is
+  available. Without one, the install still succeeds. The S-Map kernel needs GCC
+  or Clang, so on Windows S-Map uses PyTorch.
 - **CUDA:** the kernels are compiled on first use, which typically takes under
   two seconds and needs no CUDA toolkit. The result is stored in
   `~/.cache/fastccm` (or `FASTCCM_CACHE_DIR`) for later runs. The kernels split

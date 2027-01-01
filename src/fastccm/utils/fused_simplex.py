@@ -37,6 +37,22 @@ def _blocks(total, parts):
     return list(zip(edges[:-1].tolist(), edges[1:].tolist()))
 
 
+def correlations(a, aa, ab, truth):
+    """
+    Correlations from each prediction's sum, sum of squares and sum of products
+    with the targets `truth`, shaped (queries, targets). The same formula as in
+    `stream_metric_state_finalize`, constant channels included.
+    """
+    n_query, truth = len(truth), truth.astype(np.float64)
+    b, bb = truth.sum(axis=0), np.einsum("ij,ij->j", truth, truth)
+    with np.errstate(invalid="ignore", over="ignore"):
+        var_a = np.maximum(aa - a * a / n_query, 0.0)
+        var_b = np.maximum(bb - b * b / n_query, 0.0)
+        r = np.clip((ab - a * b / n_query) / np.sqrt(var_a * var_b + 1e-12), -1.0, 1.0)
+        r[(var_a <= 0) | (var_b <= 0)] = np.nan
+    return r
+
+
 def corr_scores(X_lib, X_sample, Y_lib, Y_sample, lib_idx, sample_idx,
                 x_dims, nbrs_num, library_sizes, exclusion_rad):
     """
@@ -99,15 +115,7 @@ def corr_scores(X_lib, X_sample, Y_lib, Y_sample, lib_idx, sample_idx,
         return None
     sums = outputs[0] if n_x >= 2 * threads else [sum(part) for part in zip(*outputs)]
 
-    # The correlation of `stream_metric_state_finalize`, constant channels included.
-    a, aa, ab = sums
-    truth = y_query.astype(np.float64)
-    b, bb = truth.sum(axis=0), np.einsum("ij,ij->j", truth, truth)
-    with np.errstate(invalid="ignore", over="ignore"):
-        var_a = np.maximum(aa - a * a / n_query, 0.0)
-        var_b = np.maximum(bb - b * b / n_query, 0.0)
-        r = np.clip((ab - a * b / n_query) / np.sqrt(var_a * var_b + 1e-12), -1.0, 1.0)
-        r[(var_a <= 0) | (var_b <= 0)] = np.nan
+    r = correlations(*sums, y_query)
     out = np.empty((n_sizes, e_y, n_ts_y, n_x), dtype=np.float32)
     out[order] = r.reshape(n_sizes, n_x, n_ts_y, e_y).transpose(0, 3, 2, 1)
     return torch.from_numpy(out)

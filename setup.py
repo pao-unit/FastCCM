@@ -2,11 +2,15 @@ import sys
 
 from setuptools import Extension, setup
 
-# Optional: without a compiler the install still succeeds, and simplex scoring
-# falls back to PyTorch.
+# Optional: without a compiler the install still succeeds, and scoring falls
+# back to PyTorch.
 flags = ["/O2"] if sys.platform == "win32" else [
     "-O3", "-ffp-contract=fast", "-fno-math-errno", "-fno-trapping-math",
 ]
-setup(ext_modules=[
-    Extension("fastccm._fused", ["src/fastccm/_fused.c"], optional=True, extra_compile_args=flags),
-])
+extensions = [Extension("fastccm._fused", ["src/fastccm/_fused.c"], optional=True, extra_compile_args=flags)]
+if sys.platform != "win32":  # uses GCC's vector extensions, which MSVC lacks
+    extensions.append(Extension(
+        "fastccm._smap", ["src/fastccm/_smap.c"], optional=True, extra_compile_args=flags,
+        extra_link_args=["-framework", "Accelerate"] if sys.platform == "darwin" else [],
+    ))
+setup(ext_modules=extensions)
