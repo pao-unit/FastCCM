@@ -28,9 +28,9 @@ from .utils.runtime import (
     resolve_simplex_target_batch_size,
 )
 from .utils.logger import setup_logger
-from .cuda import simplex as cuda_simplex, smap as cuda_smap
+from .cuda import simplex as cuda_simplex, smap as cuda_smap, surrogates as cuda_surrogates
 from .cuda.batches import KernelUnavailable, free_bytes
-from .utils import fused_scores, fused_simplex, fused_smap
+from .utils import fused_scores, fused_simplex, fused_smap, surrogates
 import math
 import logging
 import numbers
@@ -476,6 +476,79 @@ class PairwiseCCM:
                     out = torch.empty((*part.shape[:-2], len(Y_emb), len(X_emb)), dtype=part.dtype)
                 out[..., y0:y1, x0:x1] = part
         return out
+
+    def _surrogate_totals(self, X_emb, columns, *, length, library_sizes, tp, seed, n_surrogates, metric,
+                          exclusion_window, method, advance, **kwargs):
+        """
+        Scores of these target columns, [time][target], and the counts and moments
+        of their surrogates' scores: see `totals` in cuda/surrogates.py.
+
+        The first of `library_sizes` is for the score, the others are for the
+        convergence. They are drawn with `seed`, and with `seed`, `seed` + 1, ...
+        Sources and targets are aligned at their ends, over `length` steps.
+        """
+        get_metric(metric)  # raises if unknown
+        spectrum = np.fft.rfft(columns, axis=0)
+        spectrum[0] = 0
+        lower_is_better = metric in surrogates.LOWER_IS_BETTER
+        seeds = [seed, *range(seed, seed + len(library_sizes) - 1)]
+        points, n_x = length - tp, len(X_emb)
+        x_dims = [int(series.shape[-1]) for series in X_emb]
+
+        only_speed = {"backend", "neighbor_search", "batch_size", "target_batch_size"}
+        if (self.device.startswith("cuda") and method == "simplex" and metric != "dcorr"
+                and set(kwargs) <= {"nbrs_num", *only_speed}):
+            nbrs_num = kwargs.get("nbrs_num")
+            if nbrs_num is None or isinstance(nbrs_num, numbers.Integral):
+                nbrs_num = [d + 1 if nbrs_num is None else int(nbrs_num) for d in x_dims]
+            nbrs_num = torch.as_tensor(nbrs_num, device=self.device)
+            backend = kwargs.get("backend", "auto")
+            if len(nbrs_num) == n_x and self.__use_fused_kernel(
+                    backend, method=method, metric=metric, library_sizes=library_sizes, sample_size=points,
+                    neighbor_search=kwargs.get("neighbor_search", "auto"), x_dims=x_dims, nbrs_num=nbrs_num):
+                generator = torch.Generator(device=self.device)
+                libraries = [self.__get_random_indices(points, size, generator.manual_seed(each))
+                             for size, each in zip(library_sizes, seeds)]
+                times = torch.arange(points, device=self.device)
+
+                def load(x0, x1):
+                    return self.__centred(self.__load_rows(X_emb[x0:x1], length, [times], x1 - x0, max(x_dims)))[0]
+
+                self._release_nbr_workspace()
+                try:
+                    found = cuda_surrogates.totals(
+                        load, n_x, max(x_dims), columns, spectrum, points, len(columns) - length + tp, libraries,
+                        nbrs_num, exclusion_window, metric, lower_is_better, n_surrogates, seed,
+                        budget_bytes=int(self.memory_budget_gb * 1024 ** 3), device=times.device,
+                        logger=self.logger, advance=advance)
+                    if found is None:
+                        raise RuntimeError(_NO_NEIGHBORS)
+                    return found
+                except KernelUnavailable as error:
+                    if backend == "fused":
+                        raise
+                    warnings.warn(f"The CUDA kernels are unavailable, so PyTorch operations are used: {error}",
+                                  RuntimeWarning)
+
+        sources = [series[-length:] for series in X_emb]
+        # The kernels are faster with the columns of one target than with as many targets.
+        wide = metric not in ("neg_nrmse", "dcorr") and self.__fused_kernel_applies(
+            kwargs.get("backend", "auto"), method, metric)
+
+        def score(targets):
+            targets = targets[:, -length:].astype(np.float64 if self.dtype == torch.float64 else np.float32)
+            targets = [np.ascontiguousarray(targets.T)] if wide else targets[:, :, None]
+            scores = np.stack([self.score_matrix(
+                sources, targets, library_size=size, sample_size=None, exclusion_window=exclusion_window, tp=tp,
+                method=method, seed=each, metric=metric, clean_after=False, **kwargs)
+                for size, each in zip(library_sizes, seeds)])
+            return scores[:, :, 0] if wide else scores[:, 0]
+
+        # Surrogates whose values and scores take a part of the memory budget.
+        each = 8 * columns.shape[1] * (4 * len(columns) + len(library_sizes) * n_x)
+        together = int(max(1, min(4096, self.memory_budget_gb * 1024 ** 3 / 4 // each)))
+        return surrogates.totals(score, columns, spectrum, n_x, min(2, len(library_sizes)), lower_is_better,
+                                 n_surrogates, seed, together, advance)
 
     def predict_matrix(
             self, 

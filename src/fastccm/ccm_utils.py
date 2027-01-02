@@ -6,6 +6,7 @@ import warnings
 import torch
 import numpy as np
 from fastccm import PairwiseCCM
+from fastccm.utils.surrogates import columns_by_length
 from fastccm.utils.utils import get_td_embedding_np
 import matplotlib.pyplot as plt
 from matplotlib import cm
@@ -69,7 +70,7 @@ class Functions:
 
         return mm
 
-    def _make_total_block_progress(self, total_blocks, desc):
+    def _make_total_block_progress(self, total_blocks, desc, unit="block"):
         logger = getattr(self.ccm, "logger", None)
         if total_blocks <= 1 or logger is None:
             return None
@@ -78,7 +79,8 @@ class Functions:
         return tqdm(
             total=total_blocks,
             desc=desc,
-            unit="block",
+            unit=unit,
+            unit_scale=unit != "block",
             file=sys.stderr,
             leave=False,
             dynamic_ncols=True,
@@ -449,6 +451,137 @@ class Functions:
                 return None
             both.append(np.concatenate(parts))
         return both
+
+    def surrogate_test(
+            self,
+            X_emb,
+            Y_emb=None,
+            n_surrogates=1000,
+            library_size=None,
+            conv_library_size=None,
+            conv_draws=4,
+            exclusion_window=0,
+            tp=0,
+            method="simplex",
+            seed=None,
+            metric="corr",
+            **kwargs
+    ):
+        """
+        Test cross-map scores, and optionally their convergence, against surrogates.
+
+        Every column of the targets is replaced by random-phase (Ebisuzaki)
+        surrogates: series with the same power spectrum, and so with the same
+        autocorrelation, but with random phases. The p-value of a score is the
+        share of surrogates that the same source maps at least as well. Sources,
+        libraries and neighbors stay as they are. For float32 simplex on CUDA,
+        surrogates are made, scored and counted on the GPU.
+
+        Parameters:
+            X_emb : list[np.ndarray]
+                Source embeddings, each with shape (T, E).
+            Y_emb : list[np.ndarray] or None, optional
+                Targets, each with shape (T, E_y). Every column is tested on its own.
+                If None, defaults to X_emb. Surrogates are made from the whole series,
+                also where sources are shorter and only its end is scored.
+            n_surrogates : int, optional
+                Number of surrogates of every target. No p-value is below
+                1 / (n_surrogates + 1). Default: 1000.
+            library_size : int | "auto" | None, optional
+                Number of library points for the score. If None, all points; if "auto",
+                half of them (at most 700). Every point is a query.
+            conv_library_size : int or None, optional
+                If given, convergence is tested too: the score less the mean score
+                with `conv_draws` random libraries of this size. Default: None.
+            conv_draws : int, optional
+                Number of these small libraries. Default: 4.
+            exclusion_window : int or None, optional
+                Neighbors with |t_neighbor - t_query| <= exclusion_window are excluded.
+            tp : int, optional
+                Prediction horizon. Predicts Y[t + tp] from X[t]. Default: 0.
+            method : {"simplex", "smap"}, optional
+                Local regressor. Default: "simplex".
+            seed : int or None, optional
+                Seed for the surrogates and libraries. The score is the one of
+                `score_matrix` with this seed, and small library i is drawn with
+                seed + i. The same seed gives other surrogates on CUDA than elsewhere.
+            metric : {"corr","mse","mae","rmse","neg_nrmse","dcorr"}, optional
+                Scoring function. Default: "corr".
+            **kwargs
+                Options for PairwiseCCM.score_matrix, such as nbrs_num or theta.
+
+        Returns
+        -------
+        dict
+            {
+            "n_surrogates": int,
+            "score": np.ndarray,             # shape: (E_y, n_Y, n_X)
+            "p": np.ndarray,                 # (1 + surrogates at least as good) / (1 + n_surrogates)
+            "null_mean": np.ndarray,         # mean score of the surrogates
+            "null_std": np.ndarray,          # and its standard deviation
+            }
+            With `conv_library_size` also "conv", "p_conv", "null_mean_conv" and
+            "null_std_conv", the same for the convergence. Targets with missing
+            values, which have no spectrum, and scores that are NaN get NaN.
+        """
+        if Y_emb is None:
+            Y_emb = X_emb
+        if len(X_emb) == 0 or len(Y_emb) == 0:
+            raise ValueError("X_emb and Y_emb must be non-empty.")
+        length = self._common_length(X_emb, Y_emb)
+        points = length - int(tp)
+        if not 0 < points <= length:
+            raise ValueError("tp must be at least 0 and shorter than the series.")
+        if int(n_surrogates) < 1:
+            raise ValueError("n_surrogates must be positive.")
+        library_size = min(points, self._resolve_sizes_compute_(X_emb, Y_emb, library_size, None, tp)[0])
+        library_sizes = [library_size]
+        if conv_library_size is not None:
+            if not 0 < int(conv_library_size) < library_size:
+                raise ValueError("conv_library_size must be positive and smaller than the library for the score.")
+            if int(conv_draws) < 1:
+                raise ValueError("conv_draws must be positive.")
+            library_sizes += [int(conv_library_size)] * int(conv_draws)
+        seed = int(torch.randint(2**31 - 1, ())) if seed is None else int(seed)
+        if seed < 0:
+            raise ValueError("seed must not be negative.")
+
+        names = ("", "_conv")[:min(2, len(library_sizes))]
+        shape = (max(series.shape[-1] for series in Y_emb), len(Y_emb), len(X_emb))
+        result = {"n_surrogates": int(n_surrogates)}
+        for name in names:
+            for key in ("conv" if name else "score", f"p{name}", f"null_mean{name}", f"null_std{name}"):
+                result[key] = np.full(shape, np.nan, dtype=np.float64 if key[0] == "p" else np.float32)
+
+        groups = columns_by_length(Y_emb)
+        scores = int(n_surrogates) * len(X_emb) * sum(len(series) for series, _, _ in groups)
+        progress = self._make_total_block_progress(scores, "surrogates", unit="score")
+        try:
+            for series, dims, columns in groups:
+                usable = np.isfinite(columns).all(axis=0)
+                series, dims, columns = series[usable], dims[usable], columns[:, usable]
+                if not len(series):
+                    continue
+                observed, totals = self.ccm._surrogate_totals(
+                    X_emb, columns - columns.mean(axis=0), length=length, library_sizes=library_sizes, tp=int(tp),
+                    seed=seed, n_surrogates=int(n_surrogates), metric=metric, exclusion_window=exclusion_window,
+                    method=method, advance=progress.update if progress is not None else lambda scores: None, **kwargs
+                )
+                values = [observed[0]]
+                if len(names) == 2:
+                    values.append(observed[0] - observed[1:].mean(axis=0))
+                for name, value, (count, total, squares) in zip(names, values, totals):
+                    missing = np.isnan(value)
+                    mean = total / n_surrogates
+                    spread = np.sqrt(np.maximum(squares / n_surrogates - mean ** 2, 0))
+                    for key, found in (("conv" if name else "score", value),
+                                       (f"p{name}", (1 + count) / (1 + n_surrogates)),
+                                       (f"null_mean{name}", mean), (f"null_std{name}", spread)):
+                        result[key][dims, series] = np.where(missing, np.nan, found)
+        finally:
+            if progress is not None:
+                progress.close()
+        return result
 
     def prediction_interval_test(
             self, 

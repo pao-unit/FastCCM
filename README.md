@@ -223,7 +223,26 @@ print(conv["X_to_Y"].shape)  # (n_sizes, trials, E_y, n_Y, n_X)
 viz.plot_convergence_test(conv)
 ```
 
-### 4. Run larger jobs in blocks
+### 4. Test scores against surrogates
+
+```python
+test = funcs.surrogate_test(
+    X_emb=X_emb,
+    Y_emb=Y_emb,
+    n_surrogates=1000,
+    conv_library_size=100,  # also test the convergence from libraries of 100 points
+    exclusion_window=20,
+    seed=0,
+)
+
+print(test["p"][0])       # p-values of the scores, shape (n_Y, n_X)
+print(test["p_conv"][0])  # p-values of their convergence
+```
+
+The surrogates are random-phase (Ebisuzaki) surrogates of every target column. For
+float32 simplex on CUDA they are made, scored and counted on the GPU.
+
+### 5. Run larger jobs in blocks
 
 ```python
 import numpy as np
