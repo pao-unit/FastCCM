@@ -1125,7 +1125,11 @@ class PairwiseCCM:
             if "nbrs_num" in kwargs:
                 nbrs_num = kwargs["nbrs_num"]
                 nbrs_num = torch.tensor([nbrs_num] * num_ts_X, device=self.device) if isinstance(nbrs_num, int) \
-                        else torch.tensor(nbrs_num, device=self.device)
+                        else torch.tensor(nbrs_num, device=self.device).view(-1)
+                if len(nbrs_num) == 1:
+                    nbrs_num = nbrs_num.repeat(num_ts_X)
+                elif len(nbrs_num) != num_ts_X:
+                    raise ValueError("nbrs_num must be an int or have one entry per source series.")
             else:
                 nbrs_num = torch.tensor([X_lib_list[i].shape[-1] + 1 for i in range(num_ts_X)], device=self.device)
             target_batch_size_provided = "target_batch_size" in kwargs
