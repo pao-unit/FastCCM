@@ -8,6 +8,7 @@ operations to its whole thread pool, and those threads keep spinning afterwards.
 On machines with many cores they then hold up the kernel's threads, and the
 other way round, for far longer than the work itself takes.
 """
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -19,6 +20,8 @@ try:
     from .. import _dcorr
 except ImportError:  # no compiler at install time: callers keep the torch path
     _dcorr = None
+
+_inside = threading.local()  # what the threads of `side_by_side` know about themselves
 
 # Multiply-adds that keep a thread busy long enough to be worth starting.
 _WORK_PER_THREAD = 4_000_000  # about 1 ms
@@ -43,7 +46,19 @@ def _blocks(total, parts):
 
 
 def _thread_count(work):
+    if getattr(_inside, "side_by_side", False):
+        return 1
     return max(1, min(torch.get_num_threads(), work // _WORK_PER_THREAD))
+
+
+def side_by_side(compute, values):
+    """[compute(value) for value in values], in threads that each run their kernels alone."""
+    def one(value):
+        _inside.side_by_side = True
+        return compute(value)
+
+    with ThreadPoolExecutor(min(torch.get_num_threads(), len(values))) as pool:
+        return list(pool.map(one, values))
 
 
 def _in_threads(threads, compute):

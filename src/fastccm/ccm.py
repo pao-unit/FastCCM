@@ -370,13 +370,56 @@ class PairwiseCCM:
         With a fixed seed the libraries are `randperm(n)[:size]`: prefixes of one
         permutation, scored on the same queries. Each entry therefore equals the
         separate call. Without a seed the calls would draw independent
-        libraries, so callers must not use this.
+        libraries, so callers must not use this. A list of seeds adds an axis
+        after the sizes, or gives None where they do not fit the GPU together.
         """
         sizes = [int(size) for size in library_sizes]
         if seed is None or not sizes or min(sizes) < 1:
             return None
         out = self.__score(X_emb, Y_emb, library_size=max(sizes), library_sizes=sizes, seed=seed, **kwargs)
         return None if out is None else out.to("cpu").numpy()
+
+    def _score_trials(self, X_emb, Y_emb, library_sizes, *, seeds, **kwargs):
+        """`_score_library_sizes` for each of these seeds, stacked on a second axis."""
+        seeds = [int(seed) for seed in seeds]
+        if len(seeds) > 1 and self.device.startswith("cuda"):
+            full = False
+            try:
+                out = self._score_library_sizes(X_emb, Y_emb, library_sizes, seed=seeds, **kwargs)
+            except RuntimeError as error:
+                if not is_oom_error(error):
+                    raise
+                out, full = None, True
+            if out is not None:
+                return out
+            if full:  # out of the handler, where the tensors of the failed call are gone
+                soft_clear(self.logger, self.device)
+
+        def run(seed):
+            return self._score_library_sizes(X_emb, Y_emb, library_sizes, seed=seed, **kwargs)
+
+        if len(seeds) > 1 and self.__trials_fit_cores(X_emb, Y_emb, kwargs.get("metric", "corr")):
+            runs = fused_scores.side_by_side(run, seeds)
+        else:
+            runs = []
+            for seed in seeds:
+                runs.append(run(seed))
+                if runs[-1] is None:
+                    break
+        return None if not runs or runs[-1] is None else np.stack(runs, axis=1)
+
+    def __trials_fit_cores(self, X_emb, Y_emb, metric):
+        """
+        Whether the CPU kernel is faster with one seed per thread than with
+        threads that share out each seed: for few sources, or little data.
+        """
+        if not self.device.startswith("cpu") or metric == "dcorr":
+            return False
+        threads = torch.get_num_threads()
+        length = min(series.shape[0] for group in (X_emb, Y_emb) for series in group)
+        drawn = 8 * length * sum(series.shape[-1] for group in (X_emb, Y_emb) for series in group)
+        return ((len(X_emb) < 2 * threads or drawn <= 1 << 22)  # which fits a core's own cache
+                and drawn * threads <= self.memory_budget_gb * 1024 ** 3 / 4)
 
     def __score(self, X_emb, Y_emb, *, seed, **kwargs):
         """
@@ -404,12 +447,14 @@ class PairwiseCCM:
             try:
                 return core(seed)
             except RuntimeError as error:
-                if not is_oom_error(error) or len(X_emb) + len(Y_emb) == 2:
+                if not is_oom_error(error) or isinstance(seed, list) or len(X_emb) + len(Y_emb) == 2:
                     raise
             # Out of the handler, where the tensors of the failed call are gone.
             soft_clear(self.logger, self.device)
             steps = [-(-len(group) // 2) for group in (X_emb, Y_emb)]
 
+        if isinstance(seed, list):
+            return None
         self.logger.info("Inputs do not fit on the GPU at once: scoring groups of %d sources and %d targets", *steps)
         if seed is None:  # every group must draw the same library and queries
             seed = int(torch.randint(2**31, ()))
@@ -1174,6 +1219,11 @@ class PairwiseCCM:
             return None
         if use_fused and batch_size not in (None, "auto") and batch_size <= 0:
             raise ValueError("batch_size must be positive, 'auto', or None.")
+        if isinstance(seed, list):
+            return self.__cuda_trials(
+                X_lib_list, Y_lib_list, seed, min_len, tp, library_size_res, sample_size_res, max_E_X, max_E_Y,
+                nbrs_num, fused_sizes, exclusion_window, metric, neighbor_search,
+                required=kwargs.get("backend", "auto") == "fused" or neighbor_search == "tree")
 
         # ---------- 4) indices ----------
         gen_lib = gen_smpl = None
@@ -2145,15 +2195,16 @@ class PairwiseCCM:
             return not (wide and library_sizes[0] >= 5000)
         return applies
 
-    def __cuda_scores(self, kernel, *args, required):
+    def __cuda_scores(self, kernel, *args, required, held=0):
         """
         Scores as (n_sizes, E_y, n_Y, n_X), predictions as (1, n_query, E_y, n_Y, n_X),
-        or None when the kernels cannot be compiled here.
+        or None when the kernels cannot be compiled here. `held` counts bytes of the
+        memory budget that are in use already, apart from `args`.
         """
         self._release_nbr_workspace()  # only the PyTorch path uses it
         try:
             out = kernel.scores(
-                *args, budget_bytes=int(self.memory_budget_gb * 1024 ** 3), logger=self.logger)
+                *args, budget_bytes=int(self.memory_budget_gb * 1024 ** 3) - held, logger=self.logger)
         except KernelUnavailable as error:
             if required:
                 raise
@@ -2162,6 +2213,53 @@ class PairwiseCCM:
         if out is None:
             raise RuntimeError(_NO_NEIGHBORS)
         return out
+
+    def __cuda_trials(self, X, Y, seeds, min_len, tp, library_size, sample_size, x_width, y_width,
+                      nbrs_num, library_sizes, *args, required):
+        """
+        Simplex scores for several seeds as (n_sizes, n_seeds, E_y, n_Y, n_X),
+        or None if the series and one library with its queries do not leave most
+        of the memory budget for scoring.
+
+        The series are loaded once. Each seed draws its library and its queries
+        as a separate call would.
+        """
+        points = min_len - tp
+        library_size, sample_size = min(library_size, points), min(sample_size, points)
+        budget = int(self.memory_budget_gb * 1024 ** 3)
+        single = all(str(series.dtype).endswith(("float32", "float16")) for series in (*X, *Y))
+        step = len(X) * x_width + len(Y) * y_width  # values in a time step
+        loaded = step * min_len * (4 if single else 8)
+        drawn = step * (library_size + sample_size) * (4 if single else 8)
+        together = int((min(budget, free_bytes(self.device, budget)) / 4 - loaded) // drawn)
+        if together < 2:
+            return None
+
+        every = torch.arange(min_len, device=self.device)
+        windows = [self.__load_rows(group, min_len, [every], len(group), width)[0]
+                   for group, width in ((X, x_width), (Y, y_width))]
+        out = []
+        for first in range(0, len(seeds), together):
+            group = seeds[first:first + together]
+            generator = torch.Generator(device=self.device)
+            library, queries = (
+                torch.stack([self.__get_random_indices(points, size, generator.manual_seed(seed + offset))
+                             for seed in group])
+                for size, offset in ((library_size, 0), (sample_size, 1)))
+
+            def rows(window, times):  # [seed * series][time][width]
+                part = window.index_select(1, times.view(-1)).view(len(window), *times.shape, -1)
+                return part.transpose(0, 1).reshape(-1, times.shape[1], window.shape[-1])
+
+            scores = self.__cuda_scores(
+                cuda_simplex, *(block for window, lag in zip(windows, (0, tp)) for block in self.__centred(
+                    [rows(window, library + lag), rows(window, queries + lag)])),
+                library, queries, nbrs_num, library_sizes, *args, required=required, held=loaded)
+            if scores is None:
+                return None
+            scores = scores.reshape(*scores.shape[:3], len(group), len(X))
+            out.append(scores.permute(0, 3, 1, 2, 4).cpu())
+        return torch.cat(out, dim=1)
 
     def _release_nbr_workspace(self):
         self._nbr_workspace = {}

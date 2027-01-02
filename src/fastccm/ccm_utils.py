@@ -334,7 +334,8 @@ class Functions:
             seed : int or None, optional
                 Base seed for reproducible random sampling. For trial t, the seed passed
                 to X→Y is (seed + t) and to Y→X is (seed + t + 10000). If None, sampling
-                is non-deterministic.
+                is non-deterministic. For "simplex", tests with a seed are faster: the
+                libraries of a trial are then parts of each other and searched together.
             metric : {"corr","mse","rmse","neg_nrmse","dcorr"} or Callable, optional
                 Scoring function applied to (prediction, target). If a string, one of the
                 built-ins. If a callable, it must accept (A, B) with shapes
@@ -380,11 +381,11 @@ class Functions:
         res_X_to_Y = []
         res_Y_to_X = []
 
-        # One scan per trial covers every size when a fused kernel applies.
+        # Where a fused kernel applies, trials run together and sizes share a scan.
         swept = None
-        if seed is not None and method == "simplex":
+        if method == "simplex":
             swept = self._swept_convergence(
-                X_emb, Y_emb, library_sizes, trials, int(seed),
+                X_emb, Y_emb, library_sizes, trials, None if seed is None else int(seed),
                 sample_size=sample_size, exclusion_window=exclusion_window, tp=tp,
                 method=method, metric=metric, **kwargs
             )
@@ -429,19 +430,24 @@ class Functions:
         }
 
     def _swept_convergence(self, X_emb, Y_emb, library_sizes, trials, seed, **kwargs):
-        """Both directions as (n_sizes, trials, ...), or None to run size by size."""
+        """
+        Both directions as (n_sizes, trials, ...), or None to make a call for
+        each size and trial. Without a seed every size draws its own libraries.
+        """
         both = []
         for source, target, offset in ((X_emb, Y_emb, 0), (Y_emb, X_emb, 10000)):
-            runs = []
-            for t in range(trials):
-                scores = self.ccm._score_library_sizes(
-                    source, target, library_sizes, seed=seed + t + offset, **kwargs)
-                if scores is None:
+            if seed is not None:
+                runs = [(library_sizes, range(seed + offset, seed + offset + trials))]
+            else:
+                runs = [([size], torch.randint(2**31 - 1, (trials,)).tolist()) for size in library_sizes]
+            parts = []
+            for sizes, seeds in runs:
+                parts.append(self.ccm._score_trials(source, target, sizes, seeds=seeds, **kwargs))
+                if parts[-1] is None:
                     return None
-                runs.append(scores)
-            if not runs:
+            if not parts:
                 return None
-            both.append(np.stack(runs, axis=1))
+            both.append(np.concatenate(parts))
         return both
 
     def prediction_interval_test(

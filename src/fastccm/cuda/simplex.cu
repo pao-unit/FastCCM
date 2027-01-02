@@ -40,15 +40,18 @@ extern "C" __global__ void search(
     const float4* __restrict__ lib,       // [sources][n4][E], four library points per element, padded with NaN
     const int* __restrict__ sources,      // the ones to scan, out of n_x
     const float* __restrict__ query,      // [n_x][n_q][E]
-    const int* __restrict__ lib_time, const int* __restrict__ query_time,
+    const int* __restrict__ lib_time,     // [draws][4 * n4]
+    const int* __restrict__ query_time,   // [draws][n_q]
     const int* __restrict__ nbrs,         // [n_x]
     const int* __restrict__ ends,         // [n_sizes], where each library size stops, in groups of four
     Nbr* __restrict__ out,                // [n_sizes][n_x][n_q][k_out], or if by_query [n_q][k_out][n_sizes][n_x]
-    int* __restrict__ bad, int n4, int n_sizes, int n_x, int n_q, int k_out, int exclusion, int by_query)   // exclusion < 0: none
+    int* __restrict__ bad, int n4, int n_sizes, int n_x, int n_q, int k_out, int exclusion, int by_query,   // exclusion < 0: none
+    int per_draw)                         // sources per random library, each with its own times
 {
     const int lanes = blockDim.x / SPLIT, lane = threadIdx.x % lanes, seg = threadIdx.x / lanes;
     const int x = sources[blockIdx.y], q0 = (blockIdx.x * lanes + lane) * QT;
     if (q0 >= n_q) return;
+    lib_time += (size_t)(x / per_draw) * 4 * n4; query_time += (size_t)(x / per_draw) * n_q;
     float at[QT][E]; int now[QT], held[QT]; Best best[QT];
     // Candidates wait in shared memory until some thread of the warp has no room, so that all of them insert together.
     // Inserting at once would stall 32 threads each time one of them finds something.
@@ -171,16 +174,19 @@ template <int W> struct Run {
 extern "C" __global__ void predict(
     const Nbr* __restrict__ nbr,          // [n_x][n_q][k_out], k_out even
     const int* __restrict__ nbrs,         // [n_x]
-    const float* __restrict__ y_lib,      // [n_lib][stride], stride a multiple of 32
-    const float* __restrict__ y_query,    // [n_q][stride]
-    const float* __restrict__ mean,       // [n_y], of the targets over all queries
+    const float* __restrict__ y_lib,      // [draws][n_lib][stride], stride a multiple of 32
+    const float* __restrict__ y_query,    // [draws][n_q][stride]
+    const float* __restrict__ mean,       // [draws][n_y], of the targets over all queries
     Kept* __restrict__ out, int n_x, int n_q, int n_y, int stride, int k_out,
-    int part, int lanes, int row, int first)   // part: queries per block. Predictions of query q go to place first + q.
+    int part, int lanes, int row, int first,   // part: queries per block. Predictions of query q go to place first + q.
                                                // part, row and first are multiples of four then
+    int n_lib, int n_src, int per_draw)        // rows are [sizes][n_src], with per_draw sources per random library
 {
     const int x = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes, c = blockIdx.z;
     const int y = (blockIdx.y * lanes + threadIdx.x % lanes) * 4;
     if (x >= n_x || y >= n_y) return;
+    const size_t draw = x % n_src / per_draw;
+    y_lib += draw * n_lib * stride; y_query += draw * n_q * stride; mean += draw * n_y;
     const int q1 = min(n_q, (c + 1) * part), pairs = (nbrs[x] + 1) / 2;
     const float4* n = (const float4*)(nbr + ((size_t)x * n_q + c * part) * k_out);
     const float4* lib = (const float4*)(y_lib + y);

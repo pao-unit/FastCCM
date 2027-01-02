@@ -109,6 +109,9 @@ large matrices and long series.
   the work to fit `memory_budget_gb` (1 by default) and the free GPU memory. With
   thousands of series, a larger budget such as 8 is faster.
 
+For simplex, `convergence_test` scores many random libraries in one job. It is
+fastest with a `seed`, where all library sizes of a trial share one search.
+
 For simplex, `neighbor_search` chooses how neighbors are found, on the CPU and on
 CUDA. The result is the same either way.
 

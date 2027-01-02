@@ -66,14 +66,20 @@ class BatchedScorer:
     `x0` on as fit and returns where to go on. What their kernels keep of the
     predictions, sums or for "dcorr" all of them, they hand to `_store`, and
     predictions to return to `_store_predictions`.
+
+    With `n_draws` > 1 the inputs hold the same series once for each of several
+    random libraries, one after the other. Sources then only meet the targets of
+    their own draw, and a batch is either whole draws or part of one.
     """
 
-    def __init__(self, X_lib, X_query, Y_lib, Y_query, budget_bytes, n_sizes, metric, logger):
+    def __init__(self, X_lib, X_query, Y_lib, Y_query, budget_bytes, n_sizes, metric, logger, n_draws=1):
         self.X_lib, self.X_query, self.Y_lib, self.Y_query = X_lib, X_query, Y_lib, Y_query
         self.device, self.logger = X_lib.device, logger
         self.n_x, self.n_lib, self.width = X_lib.shape
         self.n_q = X_query.shape[1]
         self.n_ts_y, _, self.e_y = Y_lib.shape
+        self.n_ts_y //= n_draws
+        self.n_draws, self.per_draw = n_draws, self.n_x // n_draws
         self.n_y = self.n_ts_y * self.e_y
         self.n_sizes, self.metric = n_sizes, metric
         self.predicting = Y_query is None
@@ -103,7 +109,6 @@ class BatchedScorer:
 
     def run(self):
         """The result, or None if some query had no usable neighbor. A large one is on the CPU."""
-        self.before = torch.cuda.memory_allocated(self.device)
         done = 0
         while done < self.n_x:
             try:
@@ -120,7 +125,7 @@ class BatchedScorer:
         return None if self.failed.item() else self.out
 
     def _room(self):
-        """What is left of the allowance, in bytes."""
+        """What is left of the allowance, in bytes. `self.before` is what was allocated before the first batch."""
         return self.allowance - (torch.cuda.memory_allocated(self.device) - self.before)
 
     def _new(self, shape, dtype=torch.float32):
@@ -128,12 +133,13 @@ class BatchedScorer:
 
     def _sum_targets(self):
         """The means of the targets, and their sums and sums of squares around these, as [series, dimension]."""
-        self.mean = self._new((self.n_ts_y, self.e_y)).zero_()
-        self.truth = self._new((2, self.n_ts_y, self.e_y), torch.float64).zero_()
+        n_ts_y = len(self.Y_lib)  # of every draw
+        self.mean = self._new((n_ts_y, self.e_y)).zero_()
+        self.truth = self._new((2, n_ts_y, self.e_y), torch.float64).zero_()
         if self.predicting or self.metric not in ("corr", "neg_nrmse"):
             return
         step = max(1, self.allowance // (32 * self.n_q * self.e_y))
-        for y0 in range(0, self.n_ts_y, step):
+        for y0 in range(0, n_ts_y, step):
             part = slice(y0, y0 + step)
             self.mean[part] = self.Y_query[part].mean(1, dtype=torch.float64).float()
             rest = self.Y_query[part] - self.mean[part, None]
@@ -170,20 +176,31 @@ class BatchedScorer:
         step = max(1, columns // self.e_y)
         return [(y0, min(self.n_ts_y, y0 + step)) for y0 in range(0, self.n_ts_y, step)]
 
-    def _by_time(self, Y, block):
-        """A block of targets as [time][series * E_y]."""
-        return Y[slice(*block)].transpose(0, 1).reshape(Y.shape[1], -1)
+    def _draws(self, x0, x1):
+        """The draws that the sources [x0, x1) belong to."""
+        return slice(x0 // self.per_draw, (x1 - 1) // self.per_draw + 1)
+
+    def _by_draw(self, values, block, draws=slice(0, 1)):
+        """The part of `values`, one for each series of every draw, for these draws and targets: [draw][series]..."""
+        return values.view(self.n_draws, self.n_ts_y, *values.shape[1:])[draws, slice(*block)]
+
+    def _by_time(self, Y, block, draws=slice(0, 1)):
+        """A block of targets as [draw][time][series * E_y]."""
+        part = self._by_draw(Y, block, draws).transpose(1, 2)
+        return part.reshape(*part.shape[:2], -1)
 
     def _store(self, program, kept, block, x0, x1):
         """Score the sources [x0, x1) and a block of targets from what the kernels kept over all queries."""
         (y0, y1), rows = block, self.n_sizes * (x1 - x0)
+        draws = self._draws(x0, x1)
         if self.keeps_all:
-            scores = self._distance_correlations(kept, block).T[None]  # the same for every dimension
+            scores = self._distance_correlations(kept, block, draws).T[None]  # the same for every dimension
         else:
             scores = self._new((self.out.shape[1], y1 - y0, rows))
             program.launch("finish", (-(-scores.numel() // 256),), 256,
-                           kept, self.truth[:, y0:y1].contiguous(), scores,
-                           len(kept), rows, y1 - y0, self.e_y, self.n_q, _SUMMED.index(self.metric))
+                           kept, torch.stack([self._by_draw(part, block, draws) for part in self.truth]), scores,
+                           len(kept), rows, y1 - y0, self.e_y, self.n_q, _SUMMED.index(self.metric),
+                           x1 - x0, min(self.per_draw, x1 - x0))
         scores = scores.reshape(-1, y1 - y0, self.n_sizes, x1 - x0)
         self.out[:, :, y0:y1, x0:x1] = scores.permute(2, 0, 1, 3).float()
 
@@ -193,16 +210,16 @@ class BatchedScorer:
         predicted += self.mean[y0:y1].T[None, :, :, None]
         self.out[0, q0:q1, :, y0:y1, x0:x1] = predicted
 
-    def _distance_correlations(self, predicted, block):
+    def _distance_correlations(self, predicted, block, draws):
         """
-        Distance correlations as [row][series] from predictions [row][series * E_y][query].
+        Distance correlations as [row][series] from predictions [row][series * E_y][query] of one draw.
 
         Centring distances by row and column means and multiplying comes down to
         mean(a b) - 2 mean over rows of (row mean of a, row mean of b) + mean(a) mean(b).
         """
         n, n_ts_y = self.n_q, block[1] - block[0]
         truth = self._new((n_ts_y, self.e_y, self.row)).zero_()
-        truth[..., :n] = self.Y_query[slice(*block)].mT
+        truth[..., :n] = self._by_draw(self.Y_query, block, draws)[0].mT
         predicted = predicted.view(-1, n_ts_y, self.e_y, self.row)
         pairs, parts = len(predicted) * n_ts_y, -(-n // 256)
         sums = self._new((parts, 6, pairs), torch.float64)

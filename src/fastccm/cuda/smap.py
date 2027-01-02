@@ -83,10 +83,10 @@ class _Scorer(BatchedScorer):
         """One block of targets with time along the first axis: library and queries."""
         if keep and block in self.columns_kept:
             return self.columns_kept[block]
-        library = self._padded(self._by_time(self.Y_lib, block), 0)
+        library = self._padded(self._by_time(self.Y_lib, block)[0], 0)
         if self.predicting:
             library -= self.mean[slice(*block)].reshape(-1)
-        result = library, None if self.predicting else self._by_time(self.Y_query, block)
+        result = library, None if self.predicting else self._by_time(self.Y_query, block)[0]
         if keep:
             self.columns_kept[block] = result
         return result
