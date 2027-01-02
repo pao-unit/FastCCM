@@ -6,6 +6,7 @@ import warnings
 import torch
 import numpy as np
 from fastccm import PairwiseCCM
+from fastccm.utils.metrics import KERNEL_KEEPS
 from fastccm.utils.surrogates import columns_by_length
 from fastccm.utils.utils import get_td_embedding_np
 import matplotlib.pyplot as plt
@@ -701,9 +702,10 @@ class Functions:
             Any metric supported by PairwiseCCM.score_matrix. Selection keeps
             the existing rule: maximize the mean score across horizons.
         series_batch_size : positive int, "auto", or None
-            Number of series processed together by the float32 simplex/corr
-            path. "auto" estimates a size from memory_budget_gb; None batches
-            all series. Query batch_size can also be passed in kwargs.
+            Number of series processed together where PyTorch scores float32
+            simplex correlations. "auto" estimates a size from memory_budget_gb;
+            None batches all series. Query batch_size can also be passed in
+            kwargs. The compiled kernels choose their own batches.
         **kwargs
             Options for PairwiseCCM.score_matrix, including nbrs_num, theta,
             subtract_global, batch_size, and clean_after. The fast path supports
@@ -719,8 +721,9 @@ class Functions:
             tp_range, result (horizon, tau, E), optimal_tau, optimal_E, and
             values (scores at the optimum for each horizon). A 2D input returns
             one such dictionary per column, in input order. No cross-series
-            predictions are computed. The fast path supports CPU and CUDA;
-            other devices, dtypes, and methods use the original backend.
+            predictions are computed. Float32 simplex scores on CPU and CUDA use
+            the compiled kernels; other devices, dtypes, and methods use the
+            original backend.
         """
         x = np.asarray(x)
         scalar_input = x.ndim == 1
@@ -784,7 +787,7 @@ class Functions:
         L = resolve_size(library_size, 2, 700, "library_size")
         S = resolve_size(sample_size, 6, 250, "sample_size")
         fast = (
-            method == "simplex" and metric == "corr" and len(x) == len(y)
+            method == "simplex" and metric in KERNEL_KEEPS and len(x) == len(y)
             and self.ccm.device.startswith(("cpu", "cuda"))
             and self.ccm.dtype == torch.float32 and self.ccm.compute_dtype == torch.float32
             and set(kwargs) <= {"batch_size", "clean_after", "subtract_global", "nbrs_num"}
@@ -799,6 +802,7 @@ class Functions:
                 batch_size=batch_size,
                 nbrs_num=kwargs.get("nbrs_num"),
                 subtract_global=kwargs.get("subtract_global", False),
+                metric=metric,
             )
             if scores is not None and kwargs.get("clean_after", False):
                 from fastccm.utils.runtime import soft_clear

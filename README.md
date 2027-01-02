@@ -99,6 +99,7 @@ PyTorch, as does every call when the kernel is not available. Pass
 `backend="torch"` or `backend="fused"` to choose explicitly. For
 `metric="dcorr"` the kernels store no tables of distances, so it also works for
 large matrices and long series.
+`find_optimal_embedding_params` uses the same kernels for float32 simplex.
 
 - **CPU:** installing from source compiles the kernels when a C compiler is
   available. Without one, the install still succeeds. The S-Map kernel needs GCC
